@@ -7,8 +7,9 @@ import { UpdatePurchaseOrderDto } from './dto/update-purchase-order.dto';
 import { PurchaseOrdersController } from './purchase-orders.controller';
 import { unitCorrectionBlock, type UnitCorrectionContext } from './unit-correction.util';
 
-const REGISTRO = { description: 'Registro de gaveta 3/4' };
+const REGISTRO = { id: 'item-1', description: 'Registro de gaveta 3/4' };
 const nota = (status: string, ...items: string[]) => ({
+  id: 'nota-1',
   status,
   invoiceId: 'fatura-1',
   items: items.map((description) => ({ description })),
@@ -18,6 +19,7 @@ const bloqueio = (context: Partial<UnitCorrectionContext>) =>
     orderStatus: 'ISSUED',
     inboundInvoices: [],
     invoices: [],
+    linkedItems: [],
     ...context,
   });
 
@@ -47,6 +49,18 @@ describe('elegibilidade da correção de unidade', () => {
 
   it('nota sem linhas: na dúvida, bloqueia', () => {
     expect(bloqueio({ inboundInvoices: [nota('RECONCILED')] })).not.toBeNull();
+  });
+
+  it.each([
+    ['RECONCILED', 'item-1', false],
+    ['RECONCILED', 'outro', true],
+    ['CANCELLED', 'item-1', true],
+  ])('item ligado à mão em nota %s (%s)', (status, orderItemId, livre) => {
+    const resultado = bloqueio({
+      inboundInvoices: [nota(status, 'Nome do fornecedor')],
+      linkedItems: [{ inboundInvoiceId: 'nota-1', orderItemId, orderDescription: 'x' }],
+    });
+    expect(resultado === null).toBe(livre);
   });
 
   it('nota cancelada não prende o item', () => {

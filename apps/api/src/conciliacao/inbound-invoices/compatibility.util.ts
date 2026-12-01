@@ -72,6 +72,8 @@ export interface ItemComparison {
   /// ainda diverge e espera alguém confirmar; `CONFIRMED` deixou de divergir.
   /// Nulo quando não há equivalência a tratar.
   unitEquivalence: 'CONFIRMABLE' | 'CONFIRMED' | null;
+  /// O par foi ligado à mão por quem concilia, e não pela descrição.
+  manualLink: boolean;
 }
 
 /// Equivalência 1:1 confirmada por quem concilia, presa ao PAR de linhas: a
@@ -79,6 +81,56 @@ export interface ItemComparison {
 export interface UnitEquivalence {
   invoiceItemId: string;
   orderItemId: string;
+}
+
+/// Decisão de quem concilia sobre um par de linhas: `same` liga as duas apesar
+/// da descrição; sem ele, impede que o sistema ligue aquele par.
+export interface ItemLink {
+  invoiceItemId: string;
+  orderItemId: string;
+  same: boolean;
+}
+
+/// Por que as ligações não podem ser usadas, ou `null` se podem. Cada linha só
+/// entra em UMA ligação: somar duas linhas numa só seria conversão.
+export function itemLinksProblem(
+  links: ItemLink[],
+  invoiceItems: ComparableItem[],
+  orderItems: ComparableItem[],
+): string | null {
+  const pertencem = links.every(
+    (link) =>
+      invoiceItems.some((item) => item.id === link.invoiceItemId) &&
+      orderItems.some((item) => item.id === link.orderItemId),
+  );
+  if (!pertencem) return 'A ligação de itens não corresponde a esta nota e a esta ordem.';
+
+  const pares = new Set(links.map((link) => `${link.invoiceItemId}:${link.orderItemId}`));
+  const ligadas = links.filter((link) => link.same);
+  const repetida =
+    pares.size !== links.length ||
+    new Set(ligadas.map((link) => link.invoiceItemId)).size !== ligadas.length ||
+    new Set(ligadas.map((link) => link.orderItemId)).size !== ligadas.length;
+  return repetida ? 'Cada item só pode ser ligado a um item do outro lado.' : null;
+}
+
+/// Pares desfeitos cuja unidade diverge e que ninguém resolveu: os dois lados
+/// continuam soltos. Desfazer sem dizer qual é o item certo não pode servir de
+/// atalho para passar pelo bloqueio de unidade.
+export function undoneUnitConflicts(
+  links: ItemLink[],
+  items: ItemComparison[],
+): { invoice: ComparableItem; order: ComparableItem }[] {
+  return links.flatMap((link) => {
+    if (link.same) return [];
+    const invoice = items.find(
+      (item) => item.status === 'ONLY_IN_INVOICE' && item.invoice!.id === link.invoiceItemId,
+    )?.invoice;
+    const order = items.find(
+      (item) => item.status === 'ONLY_IN_ORDER' && item.order!.id === link.orderItemId,
+    )?.order;
+    return invoice && order && !sameUnit(invoice.unit, order.unit) ? [{ invoice, order }] : [];
+  });
 }
 
 export interface CompatibilityReport {
@@ -93,6 +145,8 @@ export interface CompatibilityReport {
   /// emitidas antes da estrutura de itens não têm, e isso não é divergência:
   /// é ausência de informação.
   itemsComparable: boolean;
+  /// Ver `undoneUnitConflicts`. Bloqueia, como a unidade divergente.
+  undoneUnitConflicts: { invoice: ComparableItem; order: ComparableItem }[];
 }
 
 /// Tira acento, pontuação e caixa. "CIMENTO CP-II/32" e "cimento cp ii 32"
@@ -151,16 +205,35 @@ export function compareItems(
   invoiceItems: ComparableItem[],
   orderItems: ComparableItem[],
   equivalences: UnitEquivalence[] = [],
+  links: ItemLink[] = [],
 ): ItemComparison[] {
   const usados = new Set<number>();
+  // As ligações à mão são reservadas ANTES: senão uma linha anterior da ordem
+  // poderia levar, por semelhança, a linha que a pessoa já disse de quem é.
+  const ligados = new Map<string, number>();
+  for (const link of links) {
+    const index = invoiceItems.findIndex((item) => item.id === link.invoiceItemId);
+    if (!link.same || index === -1) continue;
+    ligados.set(link.orderItemId, index);
+    usados.add(index);
+  }
   const comparisons: ItemComparison[] = [];
 
   for (const orderItem of orderItems) {
-    let melhorIndice = -1;
-    let melhorSemelhanca = 0;
+    const ligado = orderItem.id ? ligados.get(orderItem.id) : undefined;
+    let melhorIndice = ligado ?? -1;
+    let melhorSemelhanca =
+      ligado === undefined
+        ? 0
+        : descriptionSimilarity(orderItem.description, invoiceItems[ligado]!.description);
 
     invoiceItems.forEach((invoiceItem, index) => {
-      if (usados.has(index)) return;
+      if (ligado !== undefined || usados.has(index)) return;
+      const desfeito = links.some(
+        (link) =>
+          !link.same && link.invoiceItemId === invoiceItem.id && link.orderItemId === orderItem.id,
+      );
+      if (desfeito) return;
       const semelhanca = descriptionSimilarity(orderItem.description, invoiceItem.description);
       if (semelhanca > melhorSemelhanca) {
         melhorSemelhanca = semelhanca;
@@ -168,7 +241,10 @@ export function compareItems(
       }
     });
 
-    if (melhorIndice === -1 || melhorSemelhanca < DESCRIPTION_SIMILARITY_THRESHOLD) {
+    if (
+      melhorIndice === -1 ||
+      (ligado === undefined && melhorSemelhanca < DESCRIPTION_SIMILARITY_THRESHOLD)
+    ) {
       comparisons.push({
         status: 'ONLY_IN_ORDER',
         invoice: null,
@@ -176,6 +252,7 @@ export function compareItems(
         differences: [],
         similarity: 0,
         unitEquivalence: null,
+        manualLink: false,
       });
       continue;
     }
@@ -210,6 +287,7 @@ export function compareItems(
       differences,
       similarity: melhorSemelhanca,
       unitEquivalence,
+      manualLink: ligado !== undefined,
     });
   }
 
@@ -224,6 +302,7 @@ export function compareItems(
       differences: [],
       similarity: 0,
       unitEquivalence: null,
+      manualLink: false,
     });
   });
 
@@ -264,6 +343,7 @@ export function buildCompatibilityReport(
   invoice: InvoiceSide,
   order: OrderSide,
   equivalences: UnitEquivalence[] = [],
+  links: ItemLink[] = [],
 ): CompatibilityReport {
   const checks: CompatibilityCheck[] = [];
 
@@ -299,7 +379,9 @@ export function buildCompatibilityReport(
   // --- Itens ------------------------------------------------------------
   const itemsComparable =
     invoice.hasFullDocument && invoice.items.length > 0 && order.items.length > 0;
-  const items = itemsComparable ? compareItems(invoice.items, order.items, equivalences) : [];
+  const items = itemsComparable
+    ? compareItems(invoice.items, order.items, equivalences, links)
+    : [];
   const matchedItems = items.filter((item) => item.status === 'MATCH').length;
   const divergentItems = items.filter((item) => item.status !== 'MATCH').length;
 
@@ -350,5 +432,6 @@ export function buildCompatibilityReport(
     divergentItems,
     hasDivergence: checks.some((check) => check.result === 'DIVERGENT'),
     itemsComparable,
+    undoneUnitConflicts: undoneUnitConflicts(links, items),
   };
 }

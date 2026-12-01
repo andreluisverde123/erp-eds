@@ -23,6 +23,8 @@ import {
   type ComparableItem,
   type CompatibilityReport,
   type ItemComparison,
+  type ItemLink,
+  itemLinksProblem,
   type UnitEquivalence,
 } from './compatibility.util';
 import { buildInstallments, scoreCandidate, type SuggestionScore } from './reconciliation.util';
@@ -480,6 +482,7 @@ export class InboundInvoicesService {
     id: string,
     purchaseOrderId: string,
     equivalences: UnitEquivalence[] = [],
+    links: ItemLink[] = [],
   ): Promise<CompatibilityReport> {
     const invoice = await this.findOne(companyId, id);
 
@@ -508,21 +511,27 @@ export class InboundInvoicesService {
       throw new NotFoundException('Ordem de compra não encontrada.');
     }
 
+    const invoiceSide = this.toInvoiceSide(invoice);
+    const orderItems = order.items.map(toComparableItem);
+    const problema = itemLinksProblem(links, invoiceSide.items, orderItems);
+    if (problema) throw new BadRequestException(problema);
+
     const reconciled =
       (await this.reconciledAmountByOrder(companyId, [order.id])).get(order.id) ??
       new Prisma.Decimal(0);
 
     return buildCompatibilityReport(
-      this.toInvoiceSide(invoice),
+      invoiceSide,
       {
         supplierId: order.supplierId,
         supplierDocument: order.supplier.document,
         openAmount: order.totalAmount.minus(reconciled),
         issueDate: order.issueDate,
         constructionSite: order.constructionSite,
-        items: order.items.map(toComparableItem),
+        items: orderItems,
       },
       equivalences,
+      links,
     );
   }
 
@@ -678,6 +687,7 @@ export class InboundInvoicesService {
         /// auditoria. Vazio quando não há ordem (não há contra o que conferir).
         let divergenceSummary: string[] = [];
         let unitEquivalences: Prisma.InputJsonObject[] = [];
+        let itemLinks: Prisma.InputJsonObject[] = [];
 
         if (order) {
           // Fornecedor da nota e da ordem têm de ser o mesmo. Sem esta checagem, a
@@ -706,17 +716,24 @@ export class InboundInvoicesService {
           // ficar REGISTRADO na auditoria. Dele, só a UNIDADE bloqueia (abaixo);
           // quantidade e preço de item continuam sendo decisão de quem concilia,
           // e o aceite explícito continua sendo o do valor.
+          const links = dto.itemLinks ?? [];
+          const invoiceSide = this.toInvoiceSide(invoice);
+          const orderItems = order.items.map(toComparableItem);
+          const problema = itemLinksProblem(links, invoiceSide.items, orderItems);
+          if (problema) throw new BadRequestException(problema);
+
           const compatibility = buildCompatibilityReport(
-            this.toInvoiceSide(invoice),
+            invoiceSide,
             {
               supplierId: order.supplierId,
               supplierDocument: order.supplier.document,
               openAmount,
               issueDate: order.issueDate,
               constructionSite: order.constructionSite,
-              items: order.items.map(toComparableItem),
+              items: orderItems,
             },
             dto.unitEquivalences,
+            links,
           );
 
           // Unidade divergente não é aceitável como a de valor: sem um fator de
@@ -727,6 +744,25 @@ export class InboundInvoicesService {
               `A unidade de medida diverge entre a nota e a ordem ${order.code}: ${unidades.map(describeUnitDivergence).join('; ')}.`,
             );
           }
+
+          const [desfeito] = compatibility.undoneUnitConflicts;
+          if (desfeito) {
+            throw new BadRequestException(
+              `A ligação entre "${desfeito.invoice.description}" e "${desfeito.order.description}" foi desfeita, mas as unidades divergem. Indique qual é o item correto para prosseguir.`,
+            );
+          }
+
+          itemLinks = links.map((link) => {
+            const nota = invoiceSide.items.find((item) => item.id === link.invoiceItemId)!;
+            const pedido = orderItems.find((item) => item.id === link.orderItemId)!;
+            return {
+              ...link,
+              invoiceDescription: nota.description,
+              orderDescription: pedido.description,
+              invoiceUnit: nota.unit,
+              orderUnit: pedido.unit,
+            };
+          });
 
           unitEquivalences = compatibility.items
             .filter((item) => item.unitEquivalence === 'CONFIRMED')
@@ -891,6 +927,9 @@ export class InboundInvoicesService {
               installments: installments.length,
               // Quais unidades foram tratadas como a mesma coisa, linha a linha.
               unitEquivalences,
+              // Quais linhas a pessoa ligou ou desligou. A correção de unidade da
+              // OC lê isto para saber que o item já tem nota.
+              itemLinks,
             },
           },
           tx,

@@ -44,3 +44,42 @@ describe('resolução da unidade na conciliação', () => {
     expect(screen.queryByRole('checkbox')).toBeNull();
   });
 });
+
+describe('ligação de itens à mão', () => {
+  const par = { invoiceItemId: 'nf-1', orderItemId: 'oc-1' };
+  const casado = comparison('UN', 'UN', { status: 'MATCH', differences: [] });
+  const soltos = [
+    { ...casado, status: 'ONLY_IN_ORDER', invoice: null },
+    { ...casado, status: 'ONLY_IN_INVOICE', order: null },
+  ] as ItemComparison[];
+
+  it('item só na ordem oferece as linhas soltas da nota', async () => {
+    const onLink = vi.fn();
+    render(<ItemComparisonTable items={soltos} onLinkChange={onLink} />);
+    // Pelo teclado: o jsdom não tem captura de ponteiro, que o Radix usa no clique.
+    screen.getByRole('combobox', { name: /Qual item da nota/ }).focus();
+    await userEvent.keyboard('{Enter}');
+    (await screen.findByRole('option', { name: /Registro · 10/ })).focus();
+    await userEvent.keyboard('{Enter}');
+    expect(onLink).toHaveBeenCalledWith({ ...par, same: true }, true);
+  });
+
+  it('ligação do sistema pode ser desfeita; a manual volta ao que era', async () => {
+    const onLink = vi.fn();
+    const { rerender } = render(<ItemComparisonTable items={[casado]} onLinkChange={onLink} />);
+    await userEvent.click(screen.getByRole('button', { name: 'Não é o mesmo item' }));
+    expect(onLink).toHaveBeenLastCalledWith({ ...par, same: false }, true);
+
+    rerender(
+      <ItemComparisonTable items={[{ ...casado, manualLink: true }]} onLinkChange={onLink} />,
+    );
+    await userEvent.click(screen.getByRole('button', { name: 'Desfazer ligação' }));
+    expect(onLink).toHaveBeenLastCalledWith({ ...par, same: true }, false);
+  });
+
+  it('nota já conciliada não oferece ligação', () => {
+    render(<ItemComparisonTable items={[casado, ...soltos]} />);
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(screen.queryByRole('button')).toBeNull();
+  });
+});

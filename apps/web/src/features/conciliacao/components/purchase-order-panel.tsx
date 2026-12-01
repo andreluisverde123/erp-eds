@@ -21,6 +21,7 @@ import type {
   CostCenterOption,
   OpenPurchaseOrder,
   PurchaseOrderSuggestion,
+  ItemLink,
   UnitEquivalence,
 } from '../types';
 import { CompatibilityChecks } from './compatibility-checks';
@@ -57,6 +58,7 @@ interface PurchaseOrderPanelProps {
   /// Buscada sob demanda porque só faz sentido para a que foi selecionada.
   manualCompatibility?: CompatibilityReport | null;
   equivalences?: UnitEquivalence[];
+  onLinkChange?: (link: ItemLink, active: boolean) => void;
   onEquivalenceChange?: (pair: UnitEquivalence, confirmed: boolean) => void;
   readOnly?: boolean;
 }
@@ -75,6 +77,7 @@ export function PurchaseOrderPanel({
   invoiceAmount,
   manualCompatibility = null,
   equivalences,
+  onLinkChange,
   onEquivalenceChange,
   readOnly = false,
 }: PurchaseOrderPanelProps) {
@@ -323,6 +326,7 @@ export function PurchaseOrderPanel({
                       items={compatibility.items}
                       equivalences={equivalences}
                       onEquivalenceChange={readOnly ? undefined : onEquivalenceChange}
+                      onLinkChange={readOnly ? undefined : onLinkChange}
                     />
                   </>
                 )}

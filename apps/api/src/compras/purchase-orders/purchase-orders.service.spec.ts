@@ -288,6 +288,7 @@ function makeService(
       count: jest.fn(async () => financeiro.inboundInvoices.length),
     },
     accountPayable: { count: jest.fn(async () => financeiro.paidPayables ?? 0) },
+    auditLog: { findMany: jest.fn(async () => []) },
     payment: { count: jest.fn(async () => financeiro.payments ?? 0) },
     $transaction: jest.fn(async (arg: unknown) =>
       typeof arg === 'function'
@@ -951,7 +952,7 @@ describe('PurchaseOrdersService — itens da ordem de compra', () => {
       expect(ordem.financialStatus.isFullyPaid).toBe(true);
     });
 
-    it('a listagem traz a situação de todas as ordens em DUAS consultas, não duas por linha', async () => {
+    it('a listagem traz a situação de todas as ordens em consultas únicas, não por linha', async () => {
       const { service, prisma } = makeService({
         financeiro: {
           invoices: [notaDoFinanceiro([{ status: 'OPEN' }])],
@@ -969,6 +970,7 @@ describe('PurchaseOrdersService — itens da ordem de compra', () => {
       expect(data).toHaveLength(3);
       expect(prisma.invoice.findMany).toHaveBeenCalledTimes(1);
       expect(prisma.inboundInvoice.findMany).toHaveBeenCalledTimes(1);
+      expect(prisma.auditLog.findMany).toHaveBeenCalledTimes(1);
       // Só a ordem que tem nota recebe o estágio avançado.
       expect(data[0]!.financialStatus.stage).toBe('PAYABLE_CREATED');
       expect(data[1]!.financialStatus.stage).toBe('WITHOUT_INVOICE');

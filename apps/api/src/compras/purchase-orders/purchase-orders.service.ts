@@ -30,7 +30,7 @@ import { buildPurchaseOrderDocument } from './pdf/purchase-order-document';
 import { PurchaseOrderItemInputDto } from './dto/purchase-order-item-input.dto';
 import { QueryPurchaseOrderDto } from './dto/query-purchase-order.dto';
 import { CorrectItemUnitDto } from './dto/correct-item-unit.dto';
-import { unitCorrectionBlock } from './unit-correction.util';
+import { manuallyLinkedItems, unitCorrectionBlock } from './unit-correction.util';
 import { UpdatePurchaseOrderDto } from './dto/update-purchase-order.dto';
 
 const includeArgs = Prisma.validator<Prisma.PurchaseOrderDefaultArgs>()({
@@ -556,7 +556,7 @@ export class PurchaseOrdersService {
     T extends {
       id: string;
       status: string;
-      items: { description: string; unit: string }[];
+      items: { id: string; description: string; unit: string }[];
     },
   >(
     companyId: string,
@@ -599,6 +599,11 @@ export class PurchaseOrdersService {
       }),
     ]);
 
+    const linkedItems = await this.linkedItems(
+      companyId,
+      inboundInvoices.map((nota) => nota.id),
+    );
+
     return orders.map((order) => {
       const faturas = invoices.filter((invoice) => invoice.purchaseOrderId === order.id);
       const notas = inboundInvoices.filter((nota) => nota.purchaseOrderId === order.id);
@@ -606,6 +611,7 @@ export class PurchaseOrdersService {
         orderStatus: order.status,
         invoices: faturas,
         inboundInvoices: notas.filter((nota) => !nota.deletedAt),
+        linkedItems,
       };
 
       return {
@@ -617,6 +623,25 @@ export class PurchaseOrdersService {
         financialStatus: buildFinancialStatus(faturas, notas),
       };
     });
+  }
+
+  /// Itens que a conciliação ligou à mão a estas notas (ver `manuallyLinkedItems`).
+  private async linkedItems(
+    companyId: string,
+    inboundInvoiceIds: string[],
+    client: Prisma.TransactionClient = this.prisma,
+  ) {
+    if (inboundInvoiceIds.length === 0) return [];
+    const logs = await client.auditLog.findMany({
+      where: {
+        companyId,
+        entityType: 'InboundInvoice',
+        entityId: { in: inboundInvoiceIds },
+        changes: { path: ['action'], equals: 'reconcile' },
+      },
+      select: { entityId: true, changes: true },
+    });
+    return manuallyLinkedItems(logs);
   }
 
   async update(companyId: string, id: string, dto: UpdatePurchaseOrderDto) {
@@ -727,11 +752,12 @@ export class PurchaseOrdersService {
           where: { id, companyId, deletedAt: null },
           select: {
             status: true,
-            items: { where: { id: itemId }, select: { description: true, unit: true } },
+            items: { where: { id: itemId }, select: { id: true, description: true, unit: true } },
             invoices: { where: { deletedAt: null }, select: { id: true, status: true } },
             inboundInvoices: {
               where: { deletedAt: null },
               select: {
+                id: true,
                 status: true,
                 invoiceId: true,
                 items: { select: { description: true } },
@@ -748,6 +774,11 @@ export class PurchaseOrdersService {
           orderStatus: order.status,
           invoices: order.invoices,
           inboundInvoices: order.inboundInvoices,
+          linkedItems: await this.linkedItems(
+            companyId,
+            order.inboundInvoices.map((nota) => nota.id),
+            tx,
+          ),
         });
         if (bloqueio) {
           throw new BadRequestException(`A unidade não pode ser corrigida. ${bloqueio}`);

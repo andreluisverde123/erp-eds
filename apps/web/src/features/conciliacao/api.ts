@@ -14,6 +14,7 @@ import type {
   PurchaseOrderSuggestion,
   ReconcileInput,
   UnitEquivalence,
+  ItemLink,
 } from './types';
 
 export function listInboundInvoices(
@@ -38,10 +39,16 @@ export function compareWithOrder(
   id: string,
   purchaseOrderId: string,
   equivalences: UnitEquivalence[] = [],
+  links: ItemLink[] = [],
 ): Promise<CompatibilityReport> {
-  const pares = equivalences.map((par) => `${par.invoiceItemId}:${par.orderItemId}`).join(',');
+  const pares = (lista: UnitEquivalence[]) =>
+    lista.map((par) => `${par.invoiceItemId}:${par.orderItemId}`).join(',') || undefined;
   return apiClient.get(
-    `/inbound-invoices/${id}/compare/${purchaseOrderId}${toQueryString({ equivalences: pares || undefined })}`,
+    `/inbound-invoices/${id}/compare/${purchaseOrderId}${toQueryString({
+      equivalences: pares(equivalences),
+      links: pares(links.filter((link) => link.same)),
+      unlinks: pares(links.filter((link) => !link.same)),
+    })}`,
   );
 }
 

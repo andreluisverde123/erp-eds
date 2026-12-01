@@ -1,11 +1,26 @@
 import { AlertTriangle, CheckCircle2, MinusCircle } from 'lucide-react';
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow, cn } from '@repo/ui';
+import {
+  Button,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+  cn,
+} from '@repo/ui';
 
 import { formatAmount, formatQuantity } from '../format';
 import type {
   ComparableItem,
   ItemComparison,
   ItemComparisonStatus,
+  ItemLink,
   UnitEquivalence,
 } from '../types';
 
@@ -55,11 +70,14 @@ export function ItemComparisonTable({
   items,
   equivalences = [],
   onEquivalenceChange,
+  onLinkChange,
 }: {
   items: ItemComparison[];
   equivalences?: UnitEquivalence[];
   /// Ausente numa nota já conciliada: ali não há o que confirmar.
   onEquivalenceChange?: (pair: UnitEquivalence, confirmed: boolean) => void;
+  /// Ausente numa nota já conciliada, como acima.
+  onLinkChange?: (link: ItemLink, active: boolean) => void;
 }) {
   if (items.length === 0) return null;
 
@@ -106,6 +124,11 @@ export function ItemComparisonTable({
                         comparison={comparison}
                         equivalences={equivalences}
                         onChange={onEquivalenceChange}
+                      />
+                      <LinkResolution
+                        comparison={comparison}
+                        items={items}
+                        onChange={onLinkChange}
                       />
                     </div>
                   </div>
@@ -180,5 +203,68 @@ function UnitResolution({
     <span className="text-xs text-destructive max-w-44 whitespace-normal">
       {invoice.unit} e {order.unit} exigem conversão de quantidade: não é possível conciliar.
     </span>
+  );
+}
+
+/// Ligar à mão o que a descrição não ligou, ou desfazer uma ligação errada.
+/// Ligadas, as linhas passam pela MESMA conferência de quantidade, unidade e
+/// preço: a ligação só substitui o nome.
+function LinkResolution({
+  comparison,
+  items,
+  onChange,
+}: {
+  comparison: ItemComparison;
+  items: ItemComparison[];
+  onChange?: (link: ItemLink, active: boolean) => void;
+}) {
+  const { invoice, order, manualLink } = comparison;
+  if (!onChange || !order) return null;
+
+  if (invoice) {
+    const pair = { invoiceItemId: invoice.id, orderItemId: order.id };
+    return (
+      <>
+        {manualLink && <span className="text-xs text-foreground">Ligado à mão</span>}
+        <Button
+          type="button"
+          variant="link"
+          size="sm"
+          className="h-auto w-fit p-0 text-xs"
+          onClick={() =>
+            manualLink
+              ? onChange({ ...pair, same: true }, false)
+              : onChange({ ...pair, same: false }, true)
+          }
+        >
+          {manualLink ? 'Desfazer ligação' : 'Não é o mesmo item'}
+        </Button>
+      </>
+    );
+  }
+
+  const soltas = items.filter((item) => item.status === 'ONLY_IN_INVOICE');
+  if (soltas.length === 0) return null;
+  return (
+    <Select
+      value=""
+      onValueChange={(invoiceItemId) =>
+        onChange({ invoiceItemId, orderItemId: order.id, same: true }, true)
+      }
+    >
+      <SelectTrigger
+        className="h-8 w-44 text-xs"
+        aria-label={`Qual item da nota é ${order.description}`}
+      >
+        <SelectValue placeholder="É o mesmo item que…" />
+      </SelectTrigger>
+      <SelectContent>
+        {soltas.map(({ invoice: linha }) => (
+          <SelectItem key={linha!.id} value={linha!.id}>
+            {linha!.description} · {formatQuantity(linha!.quantity)} {linha!.unit ?? ''}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
   );
 }

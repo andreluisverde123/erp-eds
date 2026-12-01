@@ -8,7 +8,7 @@ import {
   listInboundInvoices,
   listOpenPurchaseOrders,
 } from '../api';
-import type { InboundInvoiceQuery, UnitEquivalence } from '../types';
+import type { InboundInvoiceQuery, ItemLink, UnitEquivalence } from '../types';
 
 export function useInboundInvoices(query: InboundInvoiceQuery) {
   return useQuery({
@@ -46,11 +46,12 @@ export function useManualOrderComparison(
   invoiceId: string | undefined,
   purchaseOrderId: string | null,
   equivalences: UnitEquivalence[],
+  links: ItemLink[],
   enabled: boolean,
 ) {
   return useQuery({
-    queryKey: ['inbound-invoices', 'compare', invoiceId, purchaseOrderId, equivalences],
-    queryFn: () => compareWithOrder(invoiceId!, purchaseOrderId!, equivalences),
+    queryKey: ['inbound-invoices', 'compare', invoiceId, purchaseOrderId, equivalences, links],
+    queryFn: () => compareWithOrder(invoiceId!, purchaseOrderId!, equivalences, links),
     // Marcar uma equivalência não pode sumir com a tabela enquanto reconfere —
     // mas a conferência de OUTRA ordem nunca serve de provisória.
     placeholderData: (previous, query) =>

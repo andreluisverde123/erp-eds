@@ -407,4 +407,120 @@ const local = url && ['localhost', '127.0.0.1'].includes(new URL(url).hostname);
     expect(r.filter((x) => x.status === 'fulfilled')).toHaveLength(1);
     expect(await s.payables()).toHaveLength(2);
   });
+
+  describe('item ligado à mão', () => {
+    const VERMELHA: Line = ['Linha vermelha 100m', 'UN', 10, 5];
+    const PEDREIRO: Line = ['LINHA P/ PEDREIRO TRANCADA', 'UN', 10, 5];
+    type Nota = { id: string; items: { id: string; description: string }[] };
+    type Cenario = Awaited<ReturnType<typeof scenario>>;
+    const link = (s: Cenario, nota: Nota, descricao: string, same = true) => ({
+      invoiceItemId: nota.items.find((i) => i.description === descricao)!.id,
+      orderItemId: s.item.id,
+      same,
+    });
+    const conciliar = (
+      s: Cenario,
+      nota: Nota,
+      itemLinks: { invoiceItemId: string; orderItemId: string; same: boolean }[],
+      extra = {},
+    ) =>
+      invoices.reconcile(s.companyId, s.user.id, undefined, nota.id, {
+        ...PAY,
+        purchaseOrderId: s.order.id,
+        acceptDivergence: true,
+        itemLinks,
+        ...extra,
+      });
+
+    it('liga, concilia, audita e não altera nota nem ordem', async () => {
+      const s = await scenario([VERMELHA]);
+      const nota = await s.addInvoice('1', [PEDREIRO]);
+      const par = link(s, nota, PEDREIRO[0]);
+      const sem = await invoices.compareWithOrder(s.companyId, nota.id, s.order.id);
+      expect(sem.items.map((i) => i.status)).toEqual(['ONLY_IN_ORDER', 'ONLY_IN_INVOICE']);
+      const com = await invoices.compareWithOrder(s.companyId, nota.id, s.order.id, [], [par]);
+      expect(com.items).toMatchObject([{ status: 'MATCH', manualLink: true }]);
+
+      expect((await conciliar(s, nota, [par])).status).toBe('RECONCILED');
+      const log = await db.auditLog.findFirstOrThrow({ where: { entityId: nota.id } });
+      expect(log).toMatchObject({
+        userId: s.user.id,
+        changes: { itemLinks: [{ ...par, orderDescription: VERMELHA[0] }] },
+      });
+      const linha = await db.inboundInvoiceItem.findFirstOrThrow({
+        where: { id: par.invoiceItemId },
+      });
+      expect(linha.description).toBe(PEDREIRO[0]);
+      const item = await db.purchaseOrderItem.findUniqueOrThrow({ where: { id: s.item.id } });
+      expect(item.description).toBe(VERMELHA[0]);
+    });
+
+    it('a unidade do par ligado é conferida e bloqueia', async () => {
+      const s = await scenario([['Linha vermelha 100m', 'PCT', 10, 5]]);
+      const nota = await s.addInvoice('1', [PEDREIRO]);
+      await expect(conciliar(s, nota, [link(s, nota, PEDREIRO[0])])).rejects.toThrow(
+        /exige conversão/,
+      );
+      expect(await s.payables()).toHaveLength(0);
+    });
+
+    it('UN x PC no par ligado exige e aceita a confirmação', async () => {
+      const s = await scenario([VERMELHA]);
+      const nota = await s.addInvoice('1', [[PEDREIRO[0], 'PC', 10, 5]]);
+      const par = link(s, nota, PEDREIRO[0]);
+      await expect(conciliar(s, nota, [par])).rejects.toThrow(/confirme a equivalência/);
+      const { same: _, ...unitEquivalence } = par;
+      const ok = await conciliar(s, nota, [par], { unitEquivalences: [unitEquivalence] });
+      expect(ok.status).toBe('RECONCILED');
+    });
+
+    it('troca a ligação errada; só desfazer não escapa do bloqueio', async () => {
+      const errada: Line = ['Linha vermelha 100m reforçada', 'CX', 1, 5];
+      const s = await scenario([VERMELHA]);
+      const nota = await s.addInvoice('1', [errada, PEDREIRO]);
+      await expect(conciliar(s, nota, [])).rejects.toThrow(/exige conversão/);
+
+      const desfeito = link(s, nota, errada[0], false);
+      await expect(conciliar(s, nota, [desfeito])).rejects.toThrow(/Indique qual é o item/);
+      expect(await s.payables()).toHaveLength(0);
+
+      await conciliar(s, nota, [desfeito, link(s, nota, PEDREIRO[0])]);
+      expect(await s.payables()).toHaveLength(2);
+    });
+
+    it('recusa linha repetida, de outra nota e de outra empresa', async () => {
+      const s = await scenario([VERMELHA]);
+      const outra = await scenario([VERMELHA]);
+      const nota = await s.addInvoice('1', [PEDREIRO, ['Prego 17x21', 'KG', 1, 5]]);
+      const par = link(s, nota, PEDREIRO[0]);
+      const alheia = await s.addInvoice('2', [PEDREIRO]);
+      for (const links of [
+        [par, link(s, nota, 'Prego 17x21')],
+        [par, { ...par, same: false }],
+      ]) {
+        await expect(conciliar(s, nota, links)).rejects.toThrow(/só pode ser ligado/);
+      }
+      for (const links of [
+        [link(s, alheia, PEDREIRO[0])],
+        [{ ...par, orderItemId: outra.item.id }],
+      ]) {
+        await expect(conciliar(s, nota, links)).rejects.toThrow(/não corresponde/);
+        await expect(
+          invoices.compareWithOrder(s.companyId, nota.id, s.order.id, [], links),
+        ).rejects.toThrow(/não corresponde/);
+      }
+      expect(await s.payables()).toHaveLength(0);
+    });
+
+    it('ligado à mão e conciliado, o item não aceita mais correção de unidade', async () => {
+      const s = await scenario([VERMELHA, REGISTRO]);
+      const nota = await s.addInvoice('1', [PEDREIRO]);
+      await conciliar(s, nota, [link(s, nota, PEDREIRO[0])]);
+      await expect(s.correct()).rejects.toThrow(/conciliada/);
+      const { items } = await orders.findOne(s.companyId, s.order.id);
+      const de = (descricao: string) => items.find((i) => i.description === descricao)!;
+      expect(de(VERMELHA[0]).correctableUnits).toEqual([]);
+      expect(de(REGISTRO[0]).correctableUnits).not.toEqual([]);
+    });
+  });
 });

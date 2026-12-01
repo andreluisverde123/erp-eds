@@ -1,3 +1,4 @@
+import type { Prisma } from '../../../generated/prisma/client';
 import {
   descriptionSimilarity,
   DESCRIPTION_SIMILARITY_THRESHOLD,
@@ -7,12 +8,40 @@ export interface UnitCorrectionContext {
   orderStatus: string;
   /// Notas recebidas vinculadas à ordem.
   inboundInvoices: {
+    id: string;
     status: string;
     invoiceId: string | null;
     items: { description: string }[];
   }[];
   /// Notas do financeiro vinculadas à ordem (as da conciliação inclusive).
   invoices: { id: string; status: string }[];
+  /// Itens ligados à mão a uma nota conciliada (ver `manuallyLinkedItems`).
+  linkedItems: LinkedItem[];
+}
+
+export interface LinkedItem {
+  inboundInvoiceId: string;
+  orderItemId: string;
+  orderDescription: string;
+}
+
+/// Extrai da auditoria das conciliações os itens ligados à mão. É o único lugar
+/// onde a ligação existe: a nota se vincula à ordem, não ao item, e por nome um
+/// item ligado à mão pareceria nunca ter recebido nota.
+export function manuallyLinkedItems(
+  logs: { entityId: string; changes: Prisma.JsonValue }[],
+): LinkedItem[] {
+  return logs.flatMap(({ entityId, changes }) => {
+    const links = (changes as { itemLinks?: unknown } | null)?.itemLinks;
+    if (!Array.isArray(links)) return [];
+    return (links as (LinkedItem & { same: boolean })[])
+      .filter((link) => link.same)
+      .map(({ orderItemId, orderDescription }) => ({
+        inboundInvoiceId: entityId,
+        orderItemId,
+        orderDescription,
+      }));
+  });
 }
 
 /// Por que a unidade deste item NÃO pode ser corrigida, ou `null` se pode.
@@ -22,7 +51,7 @@ export interface UnitCorrectionContext {
 /// quando alguma linha da nota casa com ele pelo critério da própria
 /// conciliação — e, na dúvida (nota sem linhas, ou lançada por fora), bloqueia.
 export function unitCorrectionBlock(
-  item: { description: string },
+  item: { id: string; description: string },
   context: UnitCorrectionContext,
 ): string | null {
   if (context.orderStatus === 'CANCELLED') {
@@ -36,6 +65,12 @@ export function unitCorrectionBlock(
   const conciliado = ativas.some(
     (nota) =>
       nota.items.length === 0 ||
+      // Pela descrição também: editar a ordem pode recriar a linha com outro id.
+      context.linkedItems.some(
+        (link) =>
+          link.inboundInvoiceId === nota.id &&
+          (link.orderItemId === item.id || link.orderDescription === item.description),
+      ) ||
       nota.items.some(
         (linha) =>
           descriptionSimilarity(item.description, linha.description) >=

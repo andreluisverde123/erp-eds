@@ -159,11 +159,20 @@ export interface ItemComparison {
   /// `CONFIRMABLE`: as unidades diferem mas contam 1:1 (UN e PC), falta alguém
   /// confirmar. `CONFIRMED`: confirmada, não diverge mais.
   unitEquivalence: 'CONFIRMABLE' | 'CONFIRMED' | null;
+  /// Ligado à mão, e não pela descrição.
+  manualLink: boolean;
 }
 
 export interface UnitEquivalence {
   invoiceItemId: string;
   orderItemId: string;
+}
+
+/// `same` liga as duas linhas; sem ele, impede que o sistema as ligue.
+export interface ItemLink {
+  invoiceItemId: string;
+  orderItemId: string;
+  same: boolean;
 }
 
 /// A conferência lado a lado, calculada no servidor com regras determinísticas
@@ -175,6 +184,8 @@ export interface CompatibilityReport {
   divergentItems: number;
   hasDivergence: boolean;
   itemsComparable: boolean;
+  /// Pares desfeitos, de unidade diferente, sem o item certo indicado: bloqueiam.
+  undoneUnitConflicts: { invoice: ComparableItem; order: ComparableItem }[];
 }
 
 export interface PurchaseOrderSuggestion {
@@ -271,4 +282,5 @@ export interface ReconcileInput {
   /// recusa a conciliação divergente sem este aceite.
   acceptDivergence?: boolean;
   unitEquivalences?: UnitEquivalence[];
+  itemLinks?: ItemLink[];
 }

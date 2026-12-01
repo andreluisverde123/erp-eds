@@ -22,6 +22,17 @@ export class UnitEquivalenceDto {
   orderItemId!: string;
 }
 
+export class ItemLinkDto {
+  @IsUUID(undefined, { message: 'Item da nota inválido.' })
+  invoiceItemId!: string;
+
+  @IsUUID(undefined, { message: 'Item da ordem inválido.' })
+  orderItemId!: string;
+
+  @IsBoolean()
+  same!: boolean;
+}
+
 export class ReconcileInboundInvoiceDto {
   /// A ordem de compra escolhida. Vem sempre do cliente, mesmo quando é a
   /// sugestão principal: conciliar é um ato do financeiro, não do sistema —
@@ -73,4 +84,13 @@ export class ReconcileInboundInvoiceDto {
   @ValidateNested({ each: true })
   @Type(() => UnitEquivalenceDto)
   unitEquivalences?: UnitEquivalenceDto[];
+
+  /// Pares de linhas ligados (ou desligados) à mão, porque a descrição do
+  /// emitente não permitiu ao sistema reconhecer o item. Vale só nesta nota.
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(1000)
+  @ValidateNested({ each: true })
+  @Type(() => ItemLinkDto)
+  itemLinks?: ItemLinkDto[];
 }

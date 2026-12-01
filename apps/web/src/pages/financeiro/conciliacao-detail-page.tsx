@@ -39,7 +39,11 @@ import {
   reconcileFormSchema,
   type ReconcileFormValues,
 } from '@/features/conciliacao/reconcile-form-schema';
-import type { PurchaseOrderSuggestion, UnitEquivalence } from '@/features/conciliacao/types';
+import type {
+  ItemLink,
+  PurchaseOrderSuggestion,
+  UnitEquivalence,
+} from '@/features/conciliacao/types';
 import type { ReconcileMode } from '@/features/conciliacao/components/purchase-order-panel';
 
 const LIST_PATH = '/financeiro/conciliacao';
@@ -83,6 +87,12 @@ export function ConciliacaoDetailPage() {
     pairs: [],
   });
 
+  /// Itens ligados ou desligados à mão, presos à ordem pelo mesmo motivo.
+  const [linked, setLinked] = useState<{ orderId: string; links: ItemLink[] }>({
+    orderId: '',
+    links: [],
+  });
+
   const form = useForm<ReconcileFormValues>({
     resolver: zodResolver(reconcileFormSchema),
     defaultValues: RECONCILE_FORM_DEFAULTS,
@@ -107,16 +117,17 @@ export function ConciliacaoDetailPage() {
   // a comparação dela precisa ser buscada à parte.
   const selecionadaEhSugerida = (suggestions ?? []).some((sugestao) => sugestao.id === selectedId);
   const equivalences = confirmed.orderId === selectedId ? confirmed.pairs : [];
+  const links = linked.orderId === selectedId ? linked.links : [];
   const needsComparison =
     isPending &&
     mode === 'order' &&
     Boolean(selectedId) &&
-    (!selecionadaEhSugerida || equivalences.length > 0);
+    (!selecionadaEhSugerida || equivalences.length > 0 || links.length > 0);
   const {
     data: comparisonData,
     isFetching: isRevalidating,
     isError: revalidationFailed,
-  } = useManualOrderComparison(id, selectedId || null, equivalences, needsComparison);
+  } = useManualOrderComparison(id, selectedId || null, equivalences, links, needsComparison);
   // Desligada, a consulta ainda devolveria a última conferência: sem equivalência
   // marcada, vale a da sugestão.
   const freshComparison = needsComparison ? comparisonData : undefined;
@@ -129,6 +140,15 @@ export function ConciliacaoDetailPage() {
         current.invoiceItemId !== pair.invoiceItemId || current.orderItemId !== pair.orderItemId,
     );
     setConfirmed({ orderId: selectedId, pairs: isConfirmed ? [...others, pair] : others });
+  }
+
+  /// Uma decisão por par: ligar de novo um par desfeito substitui o desfazer.
+  function handleLinkChange(link: ItemLink, active: boolean) {
+    const others = links.filter(
+      (current) =>
+        current.invoiceItemId !== link.invoiceItemId || current.orderItemId !== link.orderItemId,
+    );
+    setLinked({ orderId: selectedId, links: active ? [...others, link] : others });
   }
 
   if (!id) {
@@ -197,6 +217,7 @@ export function ConciliacaoDetailPage() {
   const unitsBlocked = Boolean(
     compatibility?.items.some((item) => item.differences.includes('unit')),
   );
+  const undoneConflict = compatibility?.undoneUnitConflicts?.[0];
   const canSubmit =
     mode === 'no-order'
       ? Boolean(costCenterId)
@@ -205,7 +226,8 @@ export function ConciliacaoDetailPage() {
         // Só com a conferência em mãos: enquanto revalida, não se confirma nada.
         Boolean(compatibility) &&
         !isRevalidating &&
-        !unitsBlocked;
+        !unitsBlocked &&
+        !undoneConflict;
 
   async function onSubmit(values: ReconcileFormValues) {
     setSubmitError(null);
@@ -220,6 +242,7 @@ export function ConciliacaoDetailPage() {
         notes: values.notes || undefined,
         acceptDivergence: divergenceAccepted || undefined,
         unitEquivalences: mode === 'order' && equivalences.length > 0 ? equivalences : undefined,
+        itemLinks: mode === 'order' && links.length > 0 ? links : undefined,
       });
       navigate(LIST_PATH);
     } catch (error) {
@@ -277,6 +300,7 @@ export function ConciliacaoDetailPage() {
               manualCompatibility={freshComparison ?? null}
               equivalences={equivalences}
               onEquivalenceChange={handleEquivalenceChange}
+              onLinkChange={handleLinkChange}
               readOnly={!isPending}
             />
           </div>
@@ -290,6 +314,18 @@ export function ConciliacaoDetailPage() {
                   <AlertDescription>
                     Há itens com unidade diferente entre a nota e a ordem. Confirme a equivalência
                     nos itens em que ela é possível, ou corrija a unidade na ordem de compra.
+                  </AlertDescription>
+                </Alert>
+              )}
+
+              {mode === 'order' && undoneConflict && (
+                <Alert variant="destructive">
+                  <AlertTriangle />
+                  <AlertTitle>Falta indicar o item correto</AlertTitle>
+                  <AlertDescription>
+                    Você desfez a ligação entre “{undoneConflict.invoice.description}” e “
+                    {undoneConflict.order.description}”, que têm unidades diferentes. Ligue um deles
+                    ao item certo para prosseguir.
                   </AlertDescription>
                 </Alert>
               )}
