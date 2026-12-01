@@ -3,6 +3,7 @@ import { downloadFile } from '@/lib/download-file';
 import { toQueryString } from '@/lib/query-string';
 
 import type {
+  CorrectItemUnitInput,
   PurchaseRequestItemInput,
   PurchaseRequestItemUpdateInput,
   PaginatedResult,
@@ -133,6 +134,15 @@ export function downloadPurchaseRequestPdf(id: string, code: string): Promise<vo
 /// vai em header, então um `<a href>` simples voltaria 401.
 export function downloadPurchaseOrderPdf(id: string, code: string): Promise<void> {
   return downloadFile(`/purchase-orders/${id}/pdf`, `${code}.pdf`);
+}
+
+/// Corrige SÓ a unidade de um item de ordem já emitida.
+export function correctPurchaseOrderItemUnit(
+  orderId: string,
+  itemId: string,
+  input: CorrectItemUnitInput,
+): Promise<PurchaseOrder> {
+  return apiClient.post(`/purchase-orders/${orderId}/items/${itemId}/correct-unit`, input);
 }
 
 export function deletePurchaseOrder(id: string): Promise<void> {

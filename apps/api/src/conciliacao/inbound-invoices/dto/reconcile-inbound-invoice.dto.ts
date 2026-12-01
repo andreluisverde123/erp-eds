@@ -1,4 +1,7 @@
+import { Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  IsArray,
   IsBoolean,
   IsEnum,
   IsISO8601,
@@ -6,9 +9,18 @@ import {
   IsString,
   IsUUID,
   MaxLength,
+  ValidateNested,
 } from 'class-validator';
 
 import { PaymentMethod, PaymentTerms } from '../../../../generated/prisma/client';
+
+export class UnitEquivalenceDto {
+  @IsUUID(undefined, { message: 'Item da nota inválido.' })
+  invoiceItemId!: string;
+
+  @IsUUID(undefined, { message: 'Item da ordem inválido.' })
+  orderItemId!: string;
+}
 
 export class ReconcileInboundInvoiceDto {
   /// A ordem de compra escolhida. Vem sempre do cliente, mesmo quando é a
@@ -52,4 +64,13 @@ export class ReconcileInboundInvoiceDto {
   @IsOptional()
   @IsBoolean()
   acceptDivergence?: boolean;
+
+  /// Itens em que a pessoa confirmou que unidade e peça são a mesma coisa. Só
+  /// vale para UN e PC: em qualquer outro par a API ignora e segue bloqueando.
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(1000)
+  @ValidateNested({ each: true })
+  @Type(() => UnitEquivalenceDto)
+  unitEquivalences?: UnitEquivalenceDto[];
 }

@@ -13,6 +13,7 @@ import type {
   PaginatedResult,
   PurchaseOrderSuggestion,
   ReconcileInput,
+  UnitEquivalence,
 } from './types';
 
 export function listInboundInvoices(
@@ -36,8 +37,12 @@ export function getPurchaseOrderSuggestions(id: string): Promise<PurchaseOrderSu
 export function compareWithOrder(
   id: string,
   purchaseOrderId: string,
+  equivalences: UnitEquivalence[] = [],
 ): Promise<CompatibilityReport> {
-  return apiClient.get(`/inbound-invoices/${id}/compare/${purchaseOrderId}`);
+  const pares = equivalences.map((par) => `${par.invoiceItemId}:${par.orderItemId}`).join(',');
+  return apiClient.get(
+    `/inbound-invoices/${id}/compare/${purchaseOrderId}${toQueryString({ equivalences: pares || undefined })}`,
+  );
 }
 
 /// Todas as ordens em aberto, sem filtro de fornecedor — para quando o

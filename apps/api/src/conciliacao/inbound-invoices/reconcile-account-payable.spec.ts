@@ -67,9 +67,17 @@ function makeService() {
     },
     supplier: { findFirst: jest.fn(async () => ({ id: FORNECEDOR })) },
     $transaction: jest.fn(async (arg: unknown) =>
-      typeof arg === 'function' ? (arg as (c: typeof tx) => Promise<unknown>)(tx) : arg,
+      typeof arg === 'function' ? (arg as (c: unknown) => Promise<unknown>)(txComLeituras) : arg,
     ),
   } as unknown as PrismaService;
+
+  // Dentro da transação a conciliação lê e grava pelo mesmo client.
+  const txComLeituras = {
+    ...prisma,
+    ...tx,
+    inboundInvoice: { ...prisma.inboundInvoice, ...tx.inboundInvoice },
+    $queryRaw: jest.fn(async () => []),
+  };
 
   const service = new InboundInvoicesService(prisma, {
     log: jest.fn().mockResolvedValue(undefined),

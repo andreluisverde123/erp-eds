@@ -6,6 +6,7 @@ import {
   Header,
   HttpCode,
   HttpStatus,
+  Ip,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -17,6 +18,7 @@ import type { Response } from 'express';
 
 import { CurrentUser } from '../../auth/decorators/current-user.decorator';
 import { RequirePermissions } from '../../auth/decorators/permissions.decorator';
+import { CorrectItemUnitDto } from './dto/correct-item-unit.dto';
 import { CreatePurchaseOrderDto } from './dto/create-purchase-order.dto';
 import { QueryPurchaseOrderDto } from './dto/query-purchase-order.dto';
 import { UpdatePurchaseOrderDto } from './dto/update-purchase-order.dto';
@@ -82,6 +84,22 @@ export class PurchaseOrdersController {
     @CurrentUser('companyId') companyId: string,
   ) {
     return this.purchaseOrdersService.update(companyId, id, dto);
+  }
+
+  /// Operação própria, e não um campo a mais no `PATCH`: a ordem já foi ao
+  /// fornecedor, e a única coisa que se corrige nela é a unidade.
+  @RequirePermissions('compras.manage')
+  @Post(':id/items/:itemId/correct-unit')
+  @HttpCode(HttpStatus.OK)
+  correctItemUnit(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('itemId', ParseUUIDPipe) itemId: string,
+    @Body() dto: CorrectItemUnitDto,
+    @CurrentUser('companyId') companyId: string,
+    @CurrentUser('sub') userId: string,
+    @Ip() ip: string,
+  ) {
+    return this.purchaseOrdersService.correctItemUnit(companyId, userId, ip, id, itemId, dto);
   }
 
   /// Cancelar é DIFERENTE de excluir, e as duas existem de propósito:

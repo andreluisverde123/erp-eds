@@ -22,8 +22,10 @@ export interface AuditLogEntry {
 export class AuditLoggerService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async log(entry: AuditLogEntry): Promise<void> {
-    await this.prisma.auditLog.create({
+  /// `client` é o `tx` de quem precisa que a auditoria caia junto com a
+  /// alteração: sem ele, o registro é gravado em conexão própria.
+  async log(entry: AuditLogEntry, client: Prisma.TransactionClient = this.prisma): Promise<void> {
+    await client.auditLog.create({
       data: {
         companyId: entry.companyId,
         userId: entry.userId ?? undefined,

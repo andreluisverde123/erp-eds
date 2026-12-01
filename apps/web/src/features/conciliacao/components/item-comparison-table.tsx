@@ -2,7 +2,12 @@ import { AlertTriangle, CheckCircle2, MinusCircle } from 'lucide-react';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow, cn } from '@repo/ui';
 
 import { formatAmount, formatQuantity } from '../format';
-import type { ComparableItem, ItemComparison, ItemComparisonStatus } from '../types';
+import type {
+  ComparableItem,
+  ItemComparison,
+  ItemComparisonStatus,
+  UnitEquivalence,
+} from '../types';
 
 const STATUS_LABEL: Record<ItemComparisonStatus, string> = {
   MATCH: 'Compatível',
@@ -46,7 +51,16 @@ function SideBySide({
 /// (determinística, sem IA). Aqui só se mostra o resultado — inclusive o que
 /// NÃO casou, que é a informação que mais importa: material cobrado sem
 /// pedido, e pedido que não veio.
-export function ItemComparisonTable({ items }: { items: ItemComparison[] }) {
+export function ItemComparisonTable({
+  items,
+  equivalences = [],
+  onEquivalenceChange,
+}: {
+  items: ItemComparison[];
+  equivalences?: UnitEquivalence[];
+  /// Ausente numa nota já conciliada: ali não há o que confirmar.
+  onEquivalenceChange?: (pair: UnitEquivalence, confirmed: boolean) => void;
+}) {
   if (items.length === 0) return null;
 
   return (
@@ -88,6 +102,11 @@ export function ItemComparisonTable({ items }: { items: ItemComparison[] }) {
                             <> · nota: “{comparison.invoice.description}”</>
                           )}
                       </span>
+                      <UnitResolution
+                        comparison={comparison}
+                        equivalences={equivalences}
+                        onChange={onEquivalenceChange}
+                      />
                     </div>
                   </div>
                 </TableCell>
@@ -121,5 +140,45 @@ export function ItemComparisonTable({ items }: { items: ItemComparison[] }) {
         </TableBody>
       </Table>
     </div>
+  );
+}
+
+/// O que fazer com a unidade divergente: confirmar, quando é UN e PC, ou saber
+/// por que está bloqueada. As demais divergências da linha não mudam com isto.
+function UnitResolution({
+  comparison,
+  equivalences,
+  onChange,
+}: {
+  comparison: ItemComparison;
+  equivalences: UnitEquivalence[];
+  onChange?: (pair: UnitEquivalence, confirmed: boolean) => void;
+}) {
+  const { invoice, order, unitEquivalence } = comparison;
+  if (!onChange || !invoice || !order) return null;
+
+  if (unitEquivalence) {
+    return (
+      <label className="flex items-start gap-2 text-xs text-foreground max-w-44 whitespace-normal">
+        <input
+          type="checkbox"
+          className="size-4 shrink-0 accent-primary"
+          checked={equivalences.some(
+            (par) => par.invoiceItemId === invoice.id && par.orderItemId === order.id,
+          )}
+          onChange={(event) =>
+            onChange({ invoiceItemId: invoice.id, orderItemId: order.id }, event.target.checked)
+          }
+        />
+        Confirmo que 1 {invoice.unit} equivale a 1 {order.unit} neste item
+      </label>
+    );
+  }
+
+  if (!comparison.differences.includes('unit')) return null;
+  return (
+    <span className="text-xs text-destructive max-w-44 whitespace-normal">
+      {invoice.unit} e {order.unit} exigem conversão de quantidade: não é possível conciliar.
+    </span>
   );
 }

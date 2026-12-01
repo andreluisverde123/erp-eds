@@ -8,7 +8,7 @@ import {
   listInboundInvoices,
   listOpenPurchaseOrders,
 } from '../api';
-import type { InboundInvoiceQuery } from '../types';
+import type { InboundInvoiceQuery, UnitEquivalence } from '../types';
 
 export function useInboundInvoices(query: InboundInvoiceQuery) {
   return useQuery({
@@ -37,19 +37,26 @@ export function usePurchaseOrderSuggestions(id: string | undefined, enabled: boo
   });
 }
 
-/// Comparação com uma ordem escolhida À MÃO.
+/// Comparação com uma ordem escolhida À MÃO, ou com equivalências confirmadas.
 ///
-/// Só dispara quando a ordem selecionada NÃO está entre as sugestões — as
+/// Sem equivalência, só dispara quando a ordem NÃO está entre as sugestões — as
 /// sugeridas já trazem a comparação delas, e refazer a conta seria a mesma
 /// requisição duas vezes.
 export function useManualOrderComparison(
   invoiceId: string | undefined,
   purchaseOrderId: string | null,
+  equivalences: UnitEquivalence[],
   enabled: boolean,
 ) {
   return useQuery({
-    queryKey: ['inbound-invoices', 'compare', invoiceId, purchaseOrderId],
-    queryFn: () => compareWithOrder(invoiceId!, purchaseOrderId!),
+    queryKey: ['inbound-invoices', 'compare', invoiceId, purchaseOrderId, equivalences],
+    queryFn: () => compareWithOrder(invoiceId!, purchaseOrderId!, equivalences),
+    // Marcar uma equivalência não pode sumir com a tabela enquanto reconfere —
+    // mas a conferência de OUTRA ordem nunca serve de provisória.
+    placeholderData: (previous, query) =>
+      query?.queryKey[2] === invoiceId && query?.queryKey[3] === purchaseOrderId
+        ? previous
+        : undefined,
     enabled: Boolean(invoiceId) && Boolean(purchaseOrderId) && enabled,
   });
 }

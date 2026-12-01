@@ -72,8 +72,18 @@ export class InboundInvoicesController {
     @Param('id', ParseUUIDPipe) id: string,
     @Param('purchaseOrderId', ParseUUIDPipe) purchaseOrderId: string,
     @CurrentUser('companyId') companyId: string,
+    /// Pares `itemDaNota:itemDaOrdem` separados por vírgula, já confirmados na
+    /// tela: revalida a conferência com eles, sem gravar nada.
+    @Query('equivalences') equivalences?: string,
   ) {
-    return this.inboundInvoices.compareWithOrder(companyId, id, purchaseOrderId);
+    const pares = (typeof equivalences === 'string' ? equivalences : '')
+      .split(',')
+      .filter(Boolean)
+      .map((par) => {
+        const [invoiceItemId = '', orderItemId = ''] = par.split(':');
+        return { invoiceItemId, orderItemId };
+      });
+    return this.inboundInvoices.compareWithOrder(companyId, id, purchaseOrderId, pares);
   }
 
   @Get('options/purchase-orders')

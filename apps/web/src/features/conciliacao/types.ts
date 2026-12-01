@@ -142,6 +142,7 @@ export interface CompatibilityCheck {
 export type ItemComparisonStatus = 'MATCH' | 'DIVERGENT' | 'ONLY_IN_INVOICE' | 'ONLY_IN_ORDER';
 
 export interface ComparableItem {
+  id: string;
   description: string;
   unit: string | null;
   quantity: string;
@@ -155,6 +156,14 @@ export interface ItemComparison {
   order: ComparableItem | null;
   differences: ('quantity' | 'unit' | 'unitPrice' | 'totalPrice')[];
   similarity: number;
+  /// `CONFIRMABLE`: as unidades diferem mas contam 1:1 (UN e PC), falta alguém
+  /// confirmar. `CONFIRMED`: confirmada, não diverge mais.
+  unitEquivalence: 'CONFIRMABLE' | 'CONFIRMED' | null;
+}
+
+export interface UnitEquivalence {
+  invoiceItemId: string;
+  orderItemId: string;
 }
 
 /// A conferência lado a lado, calculada no servidor com regras determinísticas
@@ -261,4 +270,5 @@ export interface ReconcileInput {
   /// Só é enviado depois que o usuário confirmou a divergência na tela. A API
   /// recusa a conciliação divergente sem este aceite.
   acceptDivergence?: boolean;
+  unitEquivalences?: UnitEquivalence[];
 }

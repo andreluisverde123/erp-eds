@@ -75,3 +75,74 @@ export const MEASUREMENT_UNIT_CODES: string[] = MEASUREMENT_UNITS.map((u) => u.c
 export function isCanonicalUnit(unit: string): boolean {
   return CODIGOS.has(unit);
 }
+
+/// Como o emitente da NF-e (e o histórico de texto livre) escreve cada unidade.
+/// Só abreviação INEQUÍVOCA: "LT" (litro ou lata) e "PT" (pacote ou pote) ficam
+/// de fora, porque um apelido errado aqui aceitaria medida diferente em silêncio.
+const UNIT_ALIASES: Record<string, string[]> = {
+  UN: ['UND', 'UNI', 'UNID', 'UNIDADES'],
+  PC: ['PCS', 'PECAS'],
+  CX: ['CXA', 'CAIXAS'],
+  PCT: ['PCTS', 'PACOTES'],
+  SC: ['SCO', 'SACOS'],
+  MI: ['MIL', 'MILH', 'MILHEIROS'],
+  BR: ['BARRAS'],
+  RL: ['ROLOS'],
+  CJ: ['CONJ', 'CONJUNTOS'],
+  PAR: ['PARES'],
+  M: ['MT', 'MTS', 'METRO', 'METROS'],
+  M2: ['MT2', 'METROS QUADRADOS'],
+  M3: ['MT3', 'METROS CUBICOS'],
+  KG: ['KGS', 'QUILO', 'QUILOS', 'KILO', 'QUILOGRAMAS'],
+  TON: ['TN', 'TONELADAS'],
+  L: ['LITROS'],
+  GL: ['GALOES'],
+  H: ['HR', 'HORAS'],
+  DIA: ['DIAS', 'DIARIAS'],
+};
+
+/// NFKD, e não NFD: só a decomposição de compatibilidade transforma "³" em "3".
+/// Com NFD o expoente era descartado e "M²", "M³" e "M" viravam a mesma unidade.
+function unitKey(value: string): string {
+  return value
+    .normalize('NFKD')
+    .replace(/[̀-ͯ]/g, '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, ' ')
+    .trim();
+}
+
+const CANONICAL_BY_KEY = new Map<string, string>(
+  MEASUREMENT_UNITS.flatMap(({ code, name }) =>
+    [code, name, ...(UNIT_ALIASES[code] ?? [])].map((alias): [string, string] => [
+      unitKey(alias),
+      code,
+    ]),
+  ),
+);
+
+/// Código canônico de uma unidade escrita de qualquer jeito. O que não é
+/// conhecido volta normalizado, para ainda poder ser comparado consigo mesmo.
+/// Serve só para COMPARAR — não reescreve o que a nota ou a ordem gravaram.
+export function normalizeUnit(unit: string): string {
+  const key = unitKey(unit);
+  return CANONICAL_BY_KEY.get(key) ?? key;
+}
+
+/// Unidades que contam a mesma coisa 1:1, desde que alguém confirme. Nada que
+/// dependa de fator (caixa, pacote, saco) pode entrar aqui.
+const ONE_TO_ONE_UNITS = ['UN', 'PC'];
+
+export function isOneToOneEquivalent(a: string, b: string): boolean {
+  const [first, second] = [normalizeUnit(a), normalizeUnit(b)];
+  return first !== second && ONE_TO_ONE_UNITS.includes(first) && ONE_TO_ONE_UNITS.includes(second);
+}
+
+/// Para quais códigos uma unidade pode ser corrigida sem mexer na base
+/// quantitativa: a grafia canônica dela mesma, ou a equivalente 1:1.
+export function correctableUnits(current: string): string[] {
+  return MEASUREMENT_UNIT_CODES.filter(
+    (code) =>
+      code !== current && (normalizeUnit(current) === code || isOneToOneEquivalent(current, code)),
+  );
+}

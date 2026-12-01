@@ -959,9 +959,9 @@ describe('PurchaseOrdersService — itens da ordem de compra', () => {
         },
       });
       (prisma.purchaseOrder.findMany as jest.Mock) = jest.fn(async () => [
-        { id: 'oc-1' },
-        { id: 'oc-2' },
-        { id: 'oc-3' },
+        { id: 'oc-1', items: [] },
+        { id: 'oc-2', items: [] },
+        { id: 'oc-3', items: [] },
       ]);
 
       const { data } = await service.findAll(EMPRESA_A, { page: 1, limit: 10 });

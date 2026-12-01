@@ -10,6 +10,8 @@ function invalidateAfterReconcile(queryClient: ReturnType<typeof useQueryClient>
   queryClient.invalidateQueries({ queryKey: ['inbound-invoices'] });
   queryClient.invalidateQueries({ queryKey: ['invoices'] });
   queryClient.invalidateQueries({ queryKey: ['account-payables'] });
+  // A ordem conciliada muda de situação e deixa de aceitar correção de unidade.
+  queryClient.invalidateQueries({ queryKey: ['purchase-orders'] });
 }
 
 export function useCreateInboundInvoice() {
@@ -27,6 +29,8 @@ export function useReconcileInboundInvoice(id: string) {
   return useMutation({
     mutationFn: (input: ReconcileInput) => reconcileInboundInvoice(id, input),
     onSuccess: () => invalidateAfterReconcile(queryClient),
+    // Recusada, a tela pode estar velha (saldo ou unidade mudaram): reconfere.
+    onError: () => queryClient.invalidateQueries({ queryKey: ['inbound-invoices'] }),
   });
 }
 

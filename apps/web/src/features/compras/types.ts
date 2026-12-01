@@ -258,6 +258,8 @@ export interface PurchaseOrderItem {
   id: string;
   description: string;
   unit: string;
+  /// Para quais unidades a API aceita corrigir este item. Vazia = inelegível.
+  correctableUnits: string[];
   quantity: string;
   unitPrice: string;
   /// Desconto DESTA linha, copiado da cotação ao gerar a ordem.
@@ -326,6 +328,12 @@ export interface PurchaseOrderFinancialStatus {
 /// Uma linha enviada ao criar a ordem. Só o que o comprador decide:
 /// `description` e `unit` o backend copia da origem, e `totalPrice` ele
 /// calcula.
+export interface CorrectItemUnitInput {
+  currentUnit: string;
+  unit: string;
+  reason: string;
+}
+
 export interface PurchaseOrderItemInput {
   purchaseRequestItemId: string;
   quantity: number;

@@ -1,4 +1,5 @@
 import { Prisma } from '../../../generated/prisma/client';
+import { isOneToOneEquivalent, normalizeUnit } from '../../common/units/measurement-units';
 
 /// Camada de comparação entre a nota recebida e a ordem de compra.
 ///
@@ -24,7 +25,7 @@ const AMOUNT_TOLERANCE = new Prisma.Decimal('0.01');
 /// e a obra pediu do jeito dela ("Cimento CP-II 50kg"). Exigir igualdade
 /// literal não casaria quase nada; um limiar baixo demais casaria cimento com
 /// areia. Meio termo, e o usuário confere na tela.
-const DESCRIPTION_SIMILARITY_THRESHOLD = 0.5;
+export const DESCRIPTION_SIMILARITY_THRESHOLD = 0.5;
 
 /// Palavras que não distinguem material nenhum e só inflariam a semelhança.
 const STOPWORDS = new Set(['de', 'da', 'do', 'com', 'para', 'em', 'e', 'a', 'o', 'un', 'und']);
@@ -51,6 +52,7 @@ export type ItemComparisonStatus =
   | 'ONLY_IN_ORDER';
 
 export interface ComparableItem {
+  id?: string;
   description: string;
   unit: string | null;
   quantity: Prisma.Decimal;
@@ -66,6 +68,17 @@ export interface ItemComparison {
   differences: ('quantity' | 'unit' | 'unitPrice' | 'totalPrice')[];
   /// 0 a 1 — a semelhança de descrição que produziu o casamento.
   similarity: number;
+  /// As unidades diferem, mas contam a mesma coisa 1:1 (UN e PC). `CONFIRMABLE`
+  /// ainda diverge e espera alguém confirmar; `CONFIRMED` deixou de divergir.
+  /// Nulo quando não há equivalência a tratar.
+  unitEquivalence: 'CONFIRMABLE' | 'CONFIRMED' | null;
+}
+
+/// Equivalência 1:1 confirmada por quem concilia, presa ao PAR de linhas: a
+/// confirmação de um item não vale para os outros.
+export interface UnitEquivalence {
+  invoiceItemId: string;
+  orderItemId: string;
 }
 
 export interface CompatibilityReport {
@@ -120,7 +133,7 @@ export function descriptionSimilarity(a: string, b: string): number {
 
 function sameUnit(a: string | null, b: string | null): boolean {
   if (!a || !b) return true; // unidade ausente não é divergência, é falta de dado
-  return normalizeDescription(a) === normalizeDescription(b);
+  return normalizeUnit(a) === normalizeUnit(b);
 }
 
 function within(a: Prisma.Decimal, b: Prisma.Decimal, tolerance = AMOUNT_TOLERANCE): boolean {
@@ -137,6 +150,7 @@ function within(a: Prisma.Decimal, b: Prisma.Decimal, tolerance = AMOUNT_TOLERAN
 export function compareItems(
   invoiceItems: ComparableItem[],
   orderItems: ComparableItem[],
+  equivalences: UnitEquivalence[] = [],
 ): ItemComparison[] {
   const usados = new Set<number>();
   const comparisons: ItemComparison[] = [];
@@ -161,6 +175,7 @@ export function compareItems(
         order: orderItem,
         differences: [],
         similarity: 0,
+        unitEquivalence: null,
       });
       continue;
     }
@@ -172,7 +187,19 @@ export function compareItems(
     if (!within(invoiceItem.quantity, orderItem.quantity, new Prisma.Decimal('0.001'))) {
       differences.push('quantity');
     }
-    if (!sameUnit(invoiceItem.unit, orderItem.unit)) differences.push('unit');
+    let unitEquivalence: ItemComparison['unitEquivalence'] = null;
+    if (!sameUnit(invoiceItem.unit, orderItem.unit)) {
+      // Só o que é 1:1 pode ser confirmado: uma confirmação enviada para
+      // unidades que exigem conversão é ignorada e a divergência permanece.
+      if (isOneToOneEquivalent(invoiceItem.unit!, orderItem.unit!)) {
+        unitEquivalence = equivalences.some(
+          (par) => par.invoiceItemId === invoiceItem.id && par.orderItemId === orderItem.id,
+        )
+          ? 'CONFIRMED'
+          : 'CONFIRMABLE';
+      }
+      if (unitEquivalence !== 'CONFIRMED') differences.push('unit');
+    }
     if (!within(invoiceItem.unitPrice, orderItem.unitPrice)) differences.push('unitPrice');
     if (!within(invoiceItem.totalPrice, orderItem.totalPrice)) differences.push('totalPrice');
 
@@ -182,6 +209,7 @@ export function compareItems(
       order: orderItem,
       differences,
       similarity: melhorSemelhanca,
+      unitEquivalence,
     });
   }
 
@@ -195,6 +223,7 @@ export function compareItems(
       order: null,
       differences: [],
       similarity: 0,
+      unitEquivalence: null,
     });
   });
 
@@ -234,6 +263,7 @@ export function daysBetween(a: Date, b: Date): number {
 export function buildCompatibilityReport(
   invoice: InvoiceSide,
   order: OrderSide,
+  equivalences: UnitEquivalence[] = [],
 ): CompatibilityReport {
   const checks: CompatibilityCheck[] = [];
 
@@ -269,7 +299,7 @@ export function buildCompatibilityReport(
   // --- Itens ------------------------------------------------------------
   const itemsComparable =
     invoice.hasFullDocument && invoice.items.length > 0 && order.items.length > 0;
-  const items = itemsComparable ? compareItems(invoice.items, order.items) : [];
+  const items = itemsComparable ? compareItems(invoice.items, order.items, equivalences) : [];
   const matchedItems = items.filter((item) => item.status === 'MATCH').length;
   const divergentItems = items.filter((item) => item.status !== 'MATCH').length;
 

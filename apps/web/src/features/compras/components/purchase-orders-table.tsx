@@ -179,10 +179,7 @@ export const PurchaseOrdersTable = memo(function PurchaseOrdersTable({
                             <Ban />
                             Cancelar ordem
                           </DropdownMenuItem>
-                          <DropdownMenuItem
-                            variant="destructive"
-                            onClick={() => onDelete?.(order)}
-                          >
+                          <DropdownMenuItem variant="destructive" onClick={() => onDelete?.(order)}>
                             <Trash2 />
                             Excluir
                           </DropdownMenuItem>
@@ -196,7 +193,12 @@ export const PurchaseOrdersTable = memo(function PurchaseOrdersTable({
               {aberta && (
                 <TableRow className="hover:bg-transparent">
                   <TableCell colSpan={8} className="bg-muted/30 p-0">
-                    <PurchaseOrderItemsTable items={order.items} totalAmount={order.totalAmount} />
+                    <PurchaseOrderItemsTable
+                      orderId={order.id}
+                      items={order.items}
+                      totalAmount={order.totalAmount}
+                      canManage={podeGerir}
+                    />
                     {/* Onde a compra está no financeiro. Leitura derivada — a
                         listagem já a traz junto, sem requisição extra. */}
                     <div className="border-t border-border px-4 py-3">

@@ -39,7 +39,7 @@ import {
   reconcileFormSchema,
   type ReconcileFormValues,
 } from '@/features/conciliacao/reconcile-form-schema';
-import type { PurchaseOrderSuggestion } from '@/features/conciliacao/types';
+import type { PurchaseOrderSuggestion, UnitEquivalence } from '@/features/conciliacao/types';
 import type { ReconcileMode } from '@/features/conciliacao/components/purchase-order-panel';
 
 const LIST_PATH = '/financeiro/conciliacao';
@@ -76,6 +76,13 @@ export function ConciliacaoDetailPage() {
   /// para zerá-lo (e sem o risco de o aceite de uma vazar para a seguinte).
   const [divergenceAcceptedFor, setDivergenceAcceptedFor] = useState<string | null>(null);
 
+  /// Equivalências confirmadas, presas à ordem — como o aceite acima, e pelo
+  /// mesmo motivo: trocar de OC não pode levar a confirmação junto.
+  const [confirmed, setConfirmed] = useState<{ orderId: string; pairs: UnitEquivalence[] }>({
+    orderId: '',
+    pairs: [],
+  });
+
   const form = useForm<ReconcileFormValues>({
     resolver: zodResolver(reconcileFormSchema),
     defaultValues: RECONCILE_FORM_DEFAULTS,
@@ -99,11 +106,30 @@ export function ConciliacaoDetailPage() {
   // A ordem selecionada está entre as sugestões? Se não, é escolha manual e
   // a comparação dela precisa ser buscada à parte.
   const selecionadaEhSugerida = (suggestions ?? []).some((sugestao) => sugestao.id === selectedId);
-  const { data: manualComparison } = useManualOrderComparison(
-    id,
-    selectedId || null,
-    isPending && mode === 'order' && Boolean(selectedId) && !selecionadaEhSugerida,
-  );
+  const equivalences = confirmed.orderId === selectedId ? confirmed.pairs : [];
+  const needsComparison =
+    isPending &&
+    mode === 'order' &&
+    Boolean(selectedId) &&
+    (!selecionadaEhSugerida || equivalences.length > 0);
+  const {
+    data: comparisonData,
+    isFetching: isRevalidating,
+    isError: revalidationFailed,
+  } = useManualOrderComparison(id, selectedId || null, equivalences, needsComparison);
+  // Desligada, a consulta ainda devolveria a última conferência: sem equivalência
+  // marcada, vale a da sugestão.
+  const freshComparison = needsComparison ? comparisonData : undefined;
+  const compatibility =
+    freshComparison ?? suggestions?.find((sugestao) => sugestao.id === selectedId)?.compatibility;
+
+  function handleEquivalenceChange(pair: UnitEquivalence, isConfirmed: boolean) {
+    const others = equivalences.filter(
+      (current) =>
+        current.invoiceItemId !== pair.invoiceItemId || current.orderItemId !== pair.orderItemId,
+    );
+    setConfirmed({ orderId: selectedId, pairs: isConfirmed ? [...others, pair] : others });
+  }
 
   if (!id) {
     return <Navigate to={LIST_PATH} replace />;
@@ -159,14 +185,27 @@ export function ConciliacaoDetailPage() {
   const panelSuggestions = isPending ? (suggestions ?? []) : linkedAsCandidate;
   const panelSelectedId = isPending ? selectedId || null : (invoice.purchaseOrder?.id ?? null);
 
-  const selected = suggestions?.find((suggestion) => suggestion.id === selectedId) ?? null;
+  // Inclui a ordem escolhida à mão: sem ela, o aceite da divergência de valor
+  // não aparecia e a API recusava a conciliação sem saída na tela.
+  const selected =
+    suggestions?.find((suggestion) => suggestion.id === selectedId) ??
+    openOrders?.find((order) => order.id === selectedId) ??
+    null;
   const difference = selected ? Number(invoice.totalAmount) - Number(selected.openAmount) : 0;
   const hasDivergence = selected ? Math.abs(difference) >= 0.01 : false;
   const divergenceAccepted = Boolean(selectedId) && divergenceAcceptedFor === selectedId;
+  const unitsBlocked = Boolean(
+    compatibility?.items.some((item) => item.differences.includes('unit')),
+  );
   const canSubmit =
     mode === 'no-order'
       ? Boolean(costCenterId)
-      : Boolean(selectedId) && (!hasDivergence || divergenceAccepted);
+      : Boolean(selectedId) &&
+        (!hasDivergence || divergenceAccepted) &&
+        // Só com a conferência em mãos: enquanto revalida, não se confirma nada.
+        Boolean(compatibility) &&
+        !isRevalidating &&
+        !unitsBlocked;
 
   async function onSubmit(values: ReconcileFormValues) {
     setSubmitError(null);
@@ -180,6 +219,7 @@ export function ConciliacaoDetailPage() {
         dueDate: values.dueDate || undefined,
         notes: values.notes || undefined,
         acceptDivergence: divergenceAccepted || undefined,
+        unitEquivalences: mode === 'order' && equivalences.length > 0 ? equivalences : undefined,
       });
       navigate(LIST_PATH);
     } catch (error) {
@@ -234,13 +274,32 @@ export function ConciliacaoDetailPage() {
               onCostCenterChange={setCostCenterId}
               isLoading={isLoadingSuggestions}
               invoiceAmount={invoice.totalAmount}
-              manualCompatibility={manualComparison ?? null}
+              manualCompatibility={freshComparison ?? null}
+              equivalences={equivalences}
+              onEquivalenceChange={handleEquivalenceChange}
               readOnly={!isPending}
             />
           </div>
 
           {isPending ? (
             <>
+              {mode === 'order' && unitsBlocked && (
+                <Alert variant="destructive">
+                  <AlertTriangle />
+                  <AlertTitle>Unidade de medida divergente</AlertTitle>
+                  <AlertDescription>
+                    Há itens com unidade diferente entre a nota e a ordem. Confirme a equivalência
+                    nos itens em que ela é possível, ou corrija a unidade na ordem de compra.
+                  </AlertDescription>
+                </Alert>
+              )}
+
+              {mode === 'order' && revalidationFailed && (
+                <Alert variant="destructive">
+                  <AlertTitle>Não foi possível conferir os itens. Recarregue a página.</AlertTitle>
+                </Alert>
+              )}
+
               {mode === 'order' && hasDivergence && (
                 <Alert variant="destructive">
                   <AlertTriangle />

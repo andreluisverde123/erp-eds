@@ -1,7 +1,12 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 
-import { cancelPurchaseOrder, createPurchaseOrder, deletePurchaseOrder } from '../api';
-import type { PurchaseOrderInput } from '../types';
+import {
+  cancelPurchaseOrder,
+  correctPurchaseOrderItemUnit,
+  createPurchaseOrder,
+  deletePurchaseOrder,
+} from '../api';
+import type { CorrectItemUnitInput, PurchaseOrderInput } from '../types';
 
 export function useCreatePurchaseOrder() {
   const queryClient = useQueryClient();
@@ -12,6 +17,22 @@ export function useCreatePurchaseOrder() {
       queryClient.invalidateQueries({ queryKey: ['purchase-orders'] });
       // A solicitação de origem passa a ter uma ordem vinculada.
       queryClient.invalidateQueries({ queryKey: ['purchase-requests'] });
+    },
+  });
+}
+
+export function useCorrectItemUnit(orderId: string) {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: ({ itemId, input }: { itemId: string; input: CorrectItemUnitInput }) =>
+      correctPurchaseOrderItemUnit(orderId, itemId, input),
+    // Também na recusa: ela costuma significar que a ordem mudou por baixo.
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: ['purchase-orders'] });
+      // A conferência da nota compara com a unidade da ordem.
+      queryClient.invalidateQueries({ queryKey: ['inbound-invoices'] });
+      queryClient.invalidateQueries({ queryKey: ['audit-logs'] });
     },
   });
 }

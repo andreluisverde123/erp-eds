@@ -1,4 +1,9 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 
 import { Prisma } from '../../../generated/prisma/client';
 import { auditContextStorage } from '../../common/audit-context';
@@ -6,6 +11,7 @@ import { AuditLoggerService } from '../../common/services/audit-logger.service';
 import { paginate, type PaginatedResult } from '../../common/types/paginated-result.type';
 import { mangleDeletedCode } from '../../common/utils/soft-delete.util';
 import { nextSequentialCode } from '../../common/utils/sequential-code.util';
+import { correctableUnits } from '../../common/units/measurement-units';
 import { pendingOf } from '../fulfillment';
 import { FulfillmentService } from '../fulfillment.service';
 import {
@@ -23,6 +29,8 @@ import { StorageService } from '../../storage/storage.module';
 import { buildPurchaseOrderDocument } from './pdf/purchase-order-document';
 import { PurchaseOrderItemInputDto } from './dto/purchase-order-item-input.dto';
 import { QueryPurchaseOrderDto } from './dto/query-purchase-order.dto';
+import { CorrectItemUnitDto } from './dto/correct-item-unit.dto';
+import { unitCorrectionBlock } from './unit-correction.util';
 import { UpdatePurchaseOrderDto } from './dto/update-purchase-order.dto';
 
 const includeArgs = Prisma.validator<Prisma.PurchaseOrderDefaultArgs>()({
@@ -541,10 +549,24 @@ export class PurchaseOrdersService {
   /// `companyId` entra nas duas consultas mesmo os ids já tendo saído de uma
   /// busca escopada: é a garantia que não depende de o chamador ter feito a
   /// coisa certa antes.
-  private async withFinancialStatus<T extends { id: string }>(
+  ///
+  /// Anexa também `correctableUnits` a cada linha: quem decide se a unidade pode
+  /// ser corrigida é a API, e a tela só mostra a ação onde a lista não é vazia.
+  private async withFinancialStatus<
+    T extends {
+      id: string;
+      status: string;
+      items: { description: string; unit: string }[];
+    },
+  >(
     companyId: string,
     orders: T[],
-  ): Promise<(T & { financialStatus: PurchaseOrderFinancialStatus })[]> {
+  ): Promise<
+    (T & {
+      financialStatus: PurchaseOrderFinancialStatus;
+      items: (T['items'][number] & { correctableUnits: string[] })[];
+    })[]
+  > {
     if (orders.length === 0) return [];
 
     const orderIds = orders.map((order) => order.id);
@@ -570,17 +592,31 @@ export class PurchaseOrdersService {
           series: true,
           status: true,
           reconciledAt: true,
+          deletedAt: true,
+          invoiceId: true,
+          items: { select: { description: true } },
         },
       }),
     ]);
 
-    return orders.map((order) => ({
-      ...order,
-      financialStatus: buildFinancialStatus(
-        invoices.filter((invoice) => invoice.purchaseOrderId === order.id),
-        inboundInvoices.filter((nota) => nota.purchaseOrderId === order.id),
-      ),
-    }));
+    return orders.map((order) => {
+      const faturas = invoices.filter((invoice) => invoice.purchaseOrderId === order.id);
+      const notas = inboundInvoices.filter((nota) => nota.purchaseOrderId === order.id);
+      const contexto = {
+        orderStatus: order.status,
+        invoices: faturas,
+        inboundInvoices: notas.filter((nota) => !nota.deletedAt),
+      };
+
+      return {
+        ...order,
+        items: order.items.map((item) => ({
+          ...item,
+          correctableUnits: unitCorrectionBlock(item, contexto) ? [] : correctableUnits(item.unit),
+        })),
+        financialStatus: buildFinancialStatus(faturas, notas),
+      };
+    });
   }
 
   async update(companyId: string, id: string, dto: UpdatePurchaseOrderDto) {
@@ -640,12 +676,115 @@ export class PurchaseOrdersService {
       // ordem igual, e não com as linhas em dobro. Mesma escolha que a
       // solicitação já faz ao editar os itens dela.
       if (items) {
+        // A unidade corrigida sobrevive à edição: as linhas são recriadas a
+        // partir da solicitação, e sem isto a correção sumiria sem registro.
+        await this.lockOrder(tx, companyId, id);
+        const unidades = new Map(
+          (
+            await tx.purchaseOrderItem.findMany({
+              where: { purchaseOrderId: id },
+              select: { purchaseRequestItemId: true, unit: true },
+            })
+          ).map((linha) => [linha.purchaseRequestItemId, linha.unit]),
+        );
         await tx.purchaseOrderItem.deleteMany({ where: { purchaseOrderId: id } });
         await tx.purchaseOrderItem.createMany({
-          data: items.map((item) => ({ ...item, purchaseOrderId: id })),
+          data: items.map((item) => ({
+            ...item,
+            unit: unidades.get(item.purchaseRequestItemId) ?? item.unit,
+            purchaseOrderId: id,
+          })),
         });
       }
     });
+
+    return this.findOne(companyId, id);
+  }
+
+  private async lockOrder(tx: Prisma.TransactionClient, companyId: string, id: string) {
+    await tx.$queryRaw`SELECT id FROM "PurchaseOrder" WHERE id = ${id}::uuid AND "companyId" = ${companyId}::uuid FOR UPDATE`;
+  }
+
+  /// CORRIGE A UNIDADE de um item de ordem já emitida — e só ela.
+  ///
+  /// Trava a ordem, a mesma linha que a conciliação trava: quem chega depois lê
+  /// o resultado de quem chegou antes. A auditoria vai no MESMO `tx`, ao
+  /// contrário do resto deste service: uma correção sem motivo e responsável
+  /// registrados não pode existir.
+  async correctItemUnit(
+    companyId: string,
+    userId: string,
+    ipAddress: string | undefined,
+    id: string,
+    itemId: string,
+    dto: CorrectItemUnitDto,
+  ) {
+    await this.prisma.$transaction(
+      async (tx) => {
+        await this.lockOrder(tx, companyId, id);
+
+        const order = await tx.purchaseOrder.findFirst({
+          where: { id, companyId, deletedAt: null },
+          select: {
+            status: true,
+            items: { where: { id: itemId }, select: { description: true, unit: true } },
+            invoices: { where: { deletedAt: null }, select: { id: true, status: true } },
+            inboundInvoices: {
+              where: { deletedAt: null },
+              select: {
+                status: true,
+                invoiceId: true,
+                items: { select: { description: true } },
+              },
+            },
+          },
+        });
+        if (!order) throw new NotFoundException('Ordem de compra não encontrada.');
+
+        const item = order.items[0];
+        if (!item) throw new NotFoundException('Item não encontrado nesta ordem de compra.');
+
+        const bloqueio = unitCorrectionBlock(item, {
+          orderStatus: order.status,
+          invoices: order.invoices,
+          inboundInvoices: order.inboundInvoices,
+        });
+        if (bloqueio) {
+          throw new BadRequestException(`A unidade não pode ser corrigida. ${bloqueio}`);
+        }
+        if (item.unit !== dto.currentUnit) {
+          throw new ConflictException(
+            `A unidade deste item mudou para ${item.unit} enquanto você corrigia. Confira e tente de novo.`,
+          );
+        }
+        if (!correctableUnits(item.unit).includes(dto.unit)) {
+          throw new BadRequestException(
+            `Trocar ${item.unit} por ${dto.unit} não é permitido: a correção não pode mudar a base de quantidade da compra.`,
+          );
+        }
+
+        await tx.purchaseOrderItem.update({ where: { id: itemId }, data: { unit: dto.unit } });
+        await this.auditLogger.log(
+          {
+            companyId,
+            userId,
+            action: 'UPDATE',
+            entityType: 'PurchaseOrder',
+            entityId: id,
+            ipAddress,
+            changes: {
+              unidadeDeMedida: {
+                from: `${item.description}: ${item.unit}`,
+                to: `${item.description}: ${dto.unit}`,
+              },
+              motivoDaCorrecao: { from: '—', to: dto.reason },
+            },
+          },
+          tx,
+        );
+      },
+      { timeout: 20_000, maxWait: 10_000 },
+    );
 
     return this.findOne(companyId, id);
   }

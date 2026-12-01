@@ -23,6 +23,7 @@ import {
   type ComparableItem,
   type CompatibilityReport,
   type ItemComparison,
+  type UnitEquivalence,
 } from './compatibility.util';
 import { buildInstallments, scoreCandidate, type SuggestionScore } from './reconciliation.util';
 
@@ -71,6 +72,7 @@ const detailArgs = Prisma.validator<Prisma.InboundInvoiceDefaultArgs>()({
         /// solicitação -> obra, tudo por relacionamento, sem duplicar dado.
         items: {
           select: {
+            id: true,
             description: true,
             quantity: true,
             unit: true,
@@ -258,8 +260,12 @@ export class InboundInvoicesService {
     return paginate(rows, total, page, limit);
   }
 
-  async findOne(companyId: string, id: string): Promise<InboundInvoiceDetail> {
-    const row = await this.prisma.inboundInvoice.findFirst({
+  async findOne(
+    companyId: string,
+    id: string,
+    client: Prisma.TransactionClient = this.prisma,
+  ): Promise<InboundInvoiceDetail> {
+    const row = await client.inboundInvoice.findFirst({
       where: { id, companyId, deletedAt: null },
       ...detailArgs,
     });
@@ -372,6 +378,7 @@ export class InboundInvoicesService {
         /// contra a nota do fornecedor.
         items: {
           select: {
+            id: true,
             description: true,
             quantity: true,
             unit: true,
@@ -472,6 +479,7 @@ export class InboundInvoicesService {
     companyId: string,
     id: string,
     purchaseOrderId: string,
+    equivalences: UnitEquivalence[] = [],
   ): Promise<CompatibilityReport> {
     const invoice = await this.findOne(companyId, id);
 
@@ -484,6 +492,7 @@ export class InboundInvoicesService {
         constructionSite: { select: { code: true, name: true } },
         items: {
           select: {
+            id: true,
             description: true,
             quantity: true,
             unit: true,
@@ -503,14 +512,18 @@ export class InboundInvoicesService {
       (await this.reconciledAmountByOrder(companyId, [order.id])).get(order.id) ??
       new Prisma.Decimal(0);
 
-    return buildCompatibilityReport(this.toInvoiceSide(invoice), {
-      supplierId: order.supplierId,
-      supplierDocument: order.supplier.document,
-      openAmount: order.totalAmount.minus(reconciled),
-      issueDate: order.issueDate,
-      constructionSite: order.constructionSite,
-      items: order.items.map(toComparableItem),
-    });
+    return buildCompatibilityReport(
+      this.toInvoiceSide(invoice),
+      {
+        supplierId: order.supplierId,
+        supplierDocument: order.supplier.document,
+        openAmount: order.totalAmount.minus(reconciled),
+        issueDate: order.issueDate,
+        constructionSite: order.constructionSite,
+        items: order.items.map(toComparableItem),
+      },
+      equivalences,
+    );
   }
 
   /// Ordens de compra em aberto para ESCOLHA MANUAL, sem filtro de fornecedor.
@@ -589,257 +602,304 @@ export class InboundInvoicesService {
     id: string,
     dto: ReconcileInboundInvoiceDto,
   ): Promise<InboundInvoiceDetail> {
-    const invoice = await this.findOne(companyId, id);
+    // TUDO dentro da transação, com a ordem e a nota travadas: status, saldo e
+    // unidades são conferidos sobre o que vai ser gravado. Lidos fora dela, duas
+    // notas simultâneas consumiam o mesmo saldo da ordem e viravam duas contas, e
+    // uma correção de unidade podia entrar entre a conferência e o vínculo.
+    const { invoice, order, installments, finalStatus } = await this.prisma.$transaction(
+      async (tx) => {
+        // Ordem ANTES da nota: é a mesma sequência do cancelamento da OC, e evita
+        // deadlock entre os dois.
+        if (dto.purchaseOrderId) {
+          await tx.$queryRaw`SELECT id FROM "PurchaseOrder" WHERE id = ${dto.purchaseOrderId}::uuid AND "companyId" = ${companyId}::uuid FOR UPDATE`;
+        }
+        await tx.$queryRaw`SELECT id FROM "InboundInvoice" WHERE id = ${id}::uuid AND "companyId" = ${companyId}::uuid FOR UPDATE`;
 
-    if (!RECONCILABLE_STATUSES.includes(invoice.status)) {
-      throw new BadRequestException(
-        invoice.status === 'CANCELLED'
-          ? 'Esta nota fiscal está cancelada e não pode ser conciliada.'
-          : 'Esta nota fiscal já foi conciliada.',
-      );
-    }
+        const invoice = await this.findOne(companyId, id, tx);
 
-    // DOIS CAMINHOS. Com ordem de compra, valem as regras de saldo e
-    // divergência — a nota é conferida contra um pedido aprovado. Sem ordem
-    // (compra de balcão), não há contra o que conferir: o que se exige é o
-    // centro de custo, para a despesa ter dono.
-    const order = dto.purchaseOrderId
-      ? await this.prisma.purchaseOrder.findFirst({
-          where: {
-            id: dto.purchaseOrderId,
-            companyId,
-            deletedAt: null,
-            status: { not: 'CANCELLED' },
-          },
-          select: {
-            id: true,
-            code: true,
-            supplierId: true,
-            totalAmount: true,
-            issueDate: true,
-            constructionSiteId: true,
-            costCenterId: true,
-            supplier: { select: { document: true } },
-            constructionSite: { select: { code: true, name: true } },
-            items: {
-              select: {
-                description: true,
-                quantity: true,
-                unit: true,
-                unitPrice: true,
-                totalPrice: true,
+        if (!RECONCILABLE_STATUSES.includes(invoice.status)) {
+          throw new BadRequestException(
+            invoice.status === 'CANCELLED'
+              ? 'Esta nota fiscal está cancelada e não pode ser conciliada.'
+              : 'Esta nota fiscal já foi conciliada.',
+          );
+        }
+
+        // DOIS CAMINHOS. Com ordem de compra, valem as regras de saldo e
+        // divergência — a nota é conferida contra um pedido aprovado. Sem ordem
+        // (compra de balcão), não há contra o que conferir: o que se exige é o
+        // centro de custo, para a despesa ter dono.
+        const order = dto.purchaseOrderId
+          ? await tx.purchaseOrder.findFirst({
+              where: {
+                id: dto.purchaseOrderId,
+                companyId,
+                deletedAt: null,
+                status: { not: 'CANCELLED' },
               },
-              orderBy: { createdAt: 'asc' },
+              select: {
+                id: true,
+                code: true,
+                supplierId: true,
+                totalAmount: true,
+                issueDate: true,
+                constructionSiteId: true,
+                costCenterId: true,
+                supplier: { select: { document: true } },
+                constructionSite: { select: { code: true, name: true } },
+                items: {
+                  select: {
+                    id: true,
+                    description: true,
+                    quantity: true,
+                    unit: true,
+                    unitPrice: true,
+                    totalPrice: true,
+                  },
+                  orderBy: { createdAt: 'asc' },
+                },
+              },
+            })
+          : null;
+
+        if (dto.purchaseOrderId && !order) {
+          throw new BadRequestException('Ordem de compra informada não existe ou está cancelada.');
+        }
+
+        // Pode ficar nulo quando a nota vem de uma ORDEM que não tem centro de
+        // custo. `AccountPayable.costCenterId` sempre aceitou nulo; o que mudou é
+        // que agora a ordem também pode não ter, e herdar "nada" é herdar
+        // corretamente — inventar uma conta aqui poluiria o relatório de custos
+        // com uma atribuição que ninguém decidiu.
+        let costCenterId: string | null;
+        let constructionSiteId: string | null;
+        let isDivergent = false;
+        /// O que estava divergente na hora de conciliar, em texto, para a
+        /// auditoria. Vazio quando não há ordem (não há contra o que conferir).
+        let divergenceSummary: string[] = [];
+        let unitEquivalences: Prisma.InputJsonObject[] = [];
+
+        if (order) {
+          // Fornecedor da nota e da ordem têm de ser o mesmo. Sem esta checagem, a
+          // escolha manual conseguiria fazer o que a sugestão automática se recusa.
+          if (invoice.supplierId && invoice.supplierId !== order.supplierId) {
+            throw new BadRequestException(
+              'A ordem de compra escolhida é de outro fornecedor. Selecione uma ordem do mesmo emitente da nota.',
+            );
+          }
+
+          const reconciled =
+            (await this.reconciledAmountByOrder(companyId, [order.id], tx)).get(order.id) ??
+            new Prisma.Decimal(0);
+          const openAmount = order.totalAmount.minus(reconciled);
+
+          if (openAmount.lessThanOrEqualTo(0)) {
+            throw new ConflictException(
+              `A ordem de compra ${order.code} já está totalmente conciliada e não pode receber outra nota.`,
+            );
+          }
+
+          // Divergência não bloqueia para sempre — exige aceite. A tela mostra a
+          // diferença destacada antes de deixar confirmar; a API é quem garante que
+          // ninguém pule esse passo chamando o endpoint direto.
+          // O relatório completo (valor, itens, obra, data) é montado aqui para
+          // ficar REGISTRADO na auditoria. Dele, só a UNIDADE bloqueia (abaixo);
+          // quantidade e preço de item continuam sendo decisão de quem concilia,
+          // e o aceite explícito continua sendo o do valor.
+          const compatibility = buildCompatibilityReport(
+            this.toInvoiceSide(invoice),
+            {
+              supplierId: order.supplierId,
+              supplierDocument: order.supplier.document,
+              openAmount,
+              issueDate: order.issueDate,
+              constructionSite: order.constructionSite,
+              items: order.items.map(toComparableItem),
+            },
+            dto.unitEquivalences,
+          );
+
+          // Unidade divergente não é aceitável como a de valor: sem um fator de
+          // conversão validado, ninguém sabe se "10" e "10" são a mesma coisa.
+          const unidades = compatibility.items.filter((item) => item.differences.includes('unit'));
+          if (unidades.length > 0) {
+            throw new BadRequestException(
+              `A unidade de medida diverge entre a nota e a ordem ${order.code}: ${unidades.map(describeUnitDivergence).join('; ')}.`,
+            );
+          }
+
+          unitEquivalences = compatibility.items
+            .filter((item) => item.unitEquivalence === 'CONFIRMED')
+            .map(({ invoice: nota, order: pedido }) => ({
+              invoiceItemId: nota!.id!,
+              orderItemId: pedido!.id!,
+              description: pedido!.description,
+              invoiceUnit: nota!.unit,
+              orderUnit: pedido!.unit,
+              factor: 1,
+            }));
+
+          divergenceSummary = [
+            ...compatibility.checks
+              .filter((check) => check.result === 'DIVERGENT')
+              .map((check) => `${check.label}: ${check.detail}`),
+            ...compatibility.items
+              .filter((item) => item.status !== 'MATCH')
+              .map((item) => describeItemDivergence(item)),
+          ];
+
+          isDivergent = !invoice.totalAmount.equals(openAmount);
+          if (isDivergent && !dto.acceptDivergence) {
+            throw new BadRequestException(
+              `O valor da nota (${format(invoice.totalAmount)}) difere do saldo em aberto da ordem ${order.code} (${format(openAmount)}). Confirme a divergência para prosseguir.`,
+            );
+          }
+
+          costCenterId = order.costCenterId;
+          constructionSiteId = order.constructionSiteId;
+        } else {
+          if (!dto.costCenterId) {
+            throw new BadRequestException(
+              'Sem ordem de compra, informe o centro de custo — é ele que diz a que a despesa pertence.',
+            );
+          }
+          const costCenter = await tx.costCenter.findFirst({
+            where: { id: dto.costCenterId, companyId, deletedAt: null },
+            select: { id: true, constructionSiteId: true },
+          });
+          if (!costCenter) {
+            throw new BadRequestException('Centro de custo informado não existe.');
+          }
+          costCenterId = costCenter.id;
+          // A obra vem do centro de custo, não é escolhida de novo — mesma regra
+          // que a solicitação de compra já usa. Fica nula quando o centro não
+          // pertence a obra nenhuma (Escritório, por exemplo).
+          constructionSiteId = costCenter.constructionSiteId;
+        }
+
+        // Sem fornecedor cadastrado não há como pendurar a nota do financeiro em
+        // ninguém: `Invoice.supplierId` é obrigatório. É o caso mais comum na
+        // compra de balcão, e a mensagem precisa dizer o que fazer.
+        //
+        // O vínculo da nota nasce na IMPORTAÇÃO, quando o emitente quase nunca
+        // existe ainda no cadastro — e nunca era refeito depois. O efeito é que
+        // cadastrar o fornecedor NÃO destravava as notas já na fila: elas ficavam
+        // recusadas para sempre, e o caminho de balcão era inalcançável para todas
+        // as 1.262 notas já importadas. Daí a segunda busca, por CNPJ, no ato da
+        // conciliação — o dado para resolver isso sempre esteve na própria nota.
+        let supplierId = order?.supplierId ?? invoice.supplierId;
+        if (!supplierId && invoice.supplierDocument) {
+          const cadastrado = await tx.supplier.findFirst({
+            where: { companyId, document: invoice.supplierDocument, deletedAt: null },
+            select: { id: true },
+          });
+          supplierId = cadastrado?.id ?? null;
+        }
+        if (!supplierId) {
+          throw new BadRequestException(
+            `O emitente ${invoice.supplierName} (CNPJ ${invoice.supplierDocument}) não está cadastrado como fornecedor. Cadastre-o em Compras > Fornecedores para conciliar esta nota.`,
+          );
+        }
+
+        const baseDate = dto.dueDate ? new Date(dto.dueDate) : invoice.issueDate;
+        const installments = buildInstallments(invoice.totalAmount, dto.paymentTerms, baseDate);
+        const finalStatus: InboundInvoiceStatus = isDivergent ? 'DIVERGENT' : 'RECONCILED';
+
+        // A nota do financeiro nasce já VALIDATED: ela só existe porque a
+        // conciliação aconteceu, então passar por RECEIVED seria um estado que
+        // nunca foi verdade.
+        const created = await tx.invoice.create({
+          data: {
+            companyId,
+            purchaseOrderId: order?.id ?? null,
+            supplierId,
+            constructionSiteId,
+            costCenterId,
+            number: invoice.number,
+            series: invoice.series,
+            issueDate: invoice.issueDate,
+            totalAmount: invoice.totalAmount,
+            status: 'VALIDATED',
+          },
+          select: { id: true },
+        });
+
+        await tx.accountPayable.createMany({
+          data: installments.map((installment) => ({
+            companyId,
+            // A conta nasce de nota — é o caminho que sempre existiu. O
+            // lançamento avulso do Financeiro é o outro (`MANUAL`).
+            origin: 'INVOICE' as const,
+            invoiceId: created.id,
+            // Copiados da nota que acabou de ser criada, para a parcela ter o
+            // fornecedor e a atribuição de custo na própria linha.
+            supplierId,
+            costCenterId,
+            constructionSiteId,
+            amount: installment.amount,
+            dueDate: installment.dueDate,
+          })),
+        });
+
+        await tx.inboundInvoice.update({
+          where: { id, companyId },
+          data: {
+            status: finalStatus,
+            purchaseOrderId: order?.id ?? null,
+            // Grava o vínculo que a importação não tinha como fazer, para a nota
+            // não continuar dizendo que o emitente é desconhecido depois de
+            // virar conta a pagar em nome dele.
+            supplierId,
+            invoiceId: created.id,
+            reconciledAt: new Date(),
+            reconciledById: actingUserId,
+            paymentMethod: dto.paymentMethod,
+            paymentTerms: dto.paymentTerms,
+            notes: dto.notes ?? null,
+          },
+        });
+
+        await this.auditLogger.log(
+          {
+            companyId,
+            userId: actingUserId,
+            action: 'UPDATE',
+            entityType: 'InboundInvoice',
+            entityId: id,
+            ipAddress,
+            changes: {
+              action: 'reconcile',
+              // Explícito, e não deduzido da ausência de `purchaseOrderId`: quem ler
+              // a auditoria daqui a um ano precisa ver que a nota foi MARCADA como
+              // sem ordem, não descobrir isso por um campo nulo.
+              withoutPurchaseOrder: order === null,
+              purchaseOrderId: order?.id ?? null,
+              purchaseOrderCode: order?.code ?? null,
+              costCenterId,
+              constructionSiteId,
+              supplierId,
+              status: finalStatus,
+              amountAccepted: invoice.totalAmount.toFixed(2),
+              // O que estava divergente NO MOMENTO da conciliação, e o aceite
+              // explícito de quem confirmou. Sem isto, a divergência ficava só no
+              // status e ninguém sabia depois em quê ela consistia.
+              divergences: divergenceSummary,
+              divergenceAccepted:
+                divergenceSummary.length > 0 ? Boolean(dto.acceptDivergence) : false,
+              paymentMethod: dto.paymentMethod,
+              paymentTerms: dto.paymentTerms,
+              installments: installments.length,
+              // Quais unidades foram tratadas como a mesma coisa, linha a linha.
+              unitEquivalences,
             },
           },
-        })
-      : null;
-
-    if (dto.purchaseOrderId && !order) {
-      throw new BadRequestException('Ordem de compra informada não existe ou está cancelada.');
-    }
-
-    // Pode ficar nulo quando a nota vem de uma ORDEM que não tem centro de
-    // custo. `AccountPayable.costCenterId` sempre aceitou nulo; o que mudou é
-    // que agora a ordem também pode não ter, e herdar "nada" é herdar
-    // corretamente — inventar uma conta aqui poluiria o relatório de custos
-    // com uma atribuição que ninguém decidiu.
-    let costCenterId: string | null;
-    let constructionSiteId: string | null;
-    let isDivergent = false;
-    /// O que estava divergente na hora de conciliar, em texto, para a
-    /// auditoria. Vazio quando não há ordem (não há contra o que conferir).
-    let divergenceSummary: string[] = [];
-
-    if (order) {
-      // Fornecedor da nota e da ordem têm de ser o mesmo. Sem esta checagem, a
-      // escolha manual conseguiria fazer o que a sugestão automática se recusa.
-      if (invoice.supplierId && invoice.supplierId !== order.supplierId) {
-        throw new BadRequestException(
-          'A ordem de compra escolhida é de outro fornecedor. Selecione uma ordem do mesmo emitente da nota.',
+          tx,
         );
-      }
 
-      const reconciled =
-        (await this.reconciledAmountByOrder(companyId, [order.id])).get(order.id) ??
-        new Prisma.Decimal(0);
-      const openAmount = order.totalAmount.minus(reconciled);
-
-      if (openAmount.lessThanOrEqualTo(0)) {
-        throw new ConflictException(
-          `A ordem de compra ${order.code} já está totalmente conciliada e não pode receber outra nota.`,
-        );
-      }
-
-      // Divergência não bloqueia para sempre — exige aceite. A tela mostra a
-      // diferença destacada antes de deixar confirmar; a API é quem garante que
-      // ninguém pule esse passo chamando o endpoint direto.
-      // O relatório completo (valor, itens, obra, data) é montado aqui para
-      // ficar REGISTRADO na auditoria — não para bloquear. A regra de bloqueio
-      // continua sendo só a de valor, que é a que já existia: transformar
-      // divergência de item em impedimento seria criar regra nova, e o pedido
-      // é justamente que o usuário autorizado decida.
-      const compatibility = buildCompatibilityReport(this.toInvoiceSide(invoice), {
-        supplierId: order.supplierId,
-        supplierDocument: order.supplier.document,
-        openAmount,
-        issueDate: order.issueDate,
-        constructionSite: order.constructionSite,
-        items: order.items.map(toComparableItem),
-      });
-
-      divergenceSummary = [
-        ...compatibility.checks
-          .filter((check) => check.result === 'DIVERGENT')
-          .map((check) => `${check.label}: ${check.detail}`),
-        ...compatibility.items
-          .filter((item) => item.status !== 'MATCH')
-          .map((item) => describeItemDivergence(item)),
-      ];
-
-      isDivergent = !invoice.totalAmount.equals(openAmount);
-      if (isDivergent && !dto.acceptDivergence) {
-        throw new BadRequestException(
-          `O valor da nota (${format(invoice.totalAmount)}) difere do saldo em aberto da ordem ${order.code} (${format(openAmount)}). Confirme a divergência para prosseguir.`,
-        );
-      }
-
-      costCenterId = order.costCenterId;
-      constructionSiteId = order.constructionSiteId;
-    } else {
-      if (!dto.costCenterId) {
-        throw new BadRequestException(
-          'Sem ordem de compra, informe o centro de custo — é ele que diz a que a despesa pertence.',
-        );
-      }
-      const costCenter = await this.prisma.costCenter.findFirst({
-        where: { id: dto.costCenterId, companyId, deletedAt: null },
-        select: { id: true, constructionSiteId: true },
-      });
-      if (!costCenter) {
-        throw new BadRequestException('Centro de custo informado não existe.');
-      }
-      costCenterId = costCenter.id;
-      // A obra vem do centro de custo, não é escolhida de novo — mesma regra
-      // que a solicitação de compra já usa. Fica nula quando o centro não
-      // pertence a obra nenhuma (Escritório, por exemplo).
-      constructionSiteId = costCenter.constructionSiteId;
-    }
-
-    // Sem fornecedor cadastrado não há como pendurar a nota do financeiro em
-    // ninguém: `Invoice.supplierId` é obrigatório. É o caso mais comum na
-    // compra de balcão, e a mensagem precisa dizer o que fazer.
-    //
-    // O vínculo da nota nasce na IMPORTAÇÃO, quando o emitente quase nunca
-    // existe ainda no cadastro — e nunca era refeito depois. O efeito é que
-    // cadastrar o fornecedor NÃO destravava as notas já na fila: elas ficavam
-    // recusadas para sempre, e o caminho de balcão era inalcançável para todas
-    // as 1.262 notas já importadas. Daí a segunda busca, por CNPJ, no ato da
-    // conciliação — o dado para resolver isso sempre esteve na própria nota.
-    let supplierId = order?.supplierId ?? invoice.supplierId;
-    if (!supplierId && invoice.supplierDocument) {
-      const cadastrado = await this.prisma.supplier.findFirst({
-        where: { companyId, document: invoice.supplierDocument, deletedAt: null },
-        select: { id: true },
-      });
-      supplierId = cadastrado?.id ?? null;
-    }
-    if (!supplierId) {
-      throw new BadRequestException(
-        `O emitente ${invoice.supplierName} (CNPJ ${invoice.supplierDocument}) não está cadastrado como fornecedor. Cadastre-o em Compras > Fornecedores para conciliar esta nota.`,
-      );
-    }
-
-    const baseDate = dto.dueDate ? new Date(dto.dueDate) : invoice.issueDate;
-    const installments = buildInstallments(invoice.totalAmount, dto.paymentTerms, baseDate);
-    const finalStatus: InboundInvoiceStatus = isDivergent ? 'DIVERGENT' : 'RECONCILED';
-
-    await this.prisma.$transaction(async (tx) => {
-      // A nota do financeiro nasce já VALIDATED: ela só existe porque a
-      // conciliação aconteceu, então passar por RECEIVED seria um estado que
-      // nunca foi verdade.
-      const created = await tx.invoice.create({
-        data: {
-          companyId,
-          purchaseOrderId: order?.id ?? null,
-          supplierId,
-          constructionSiteId,
-          costCenterId,
-          number: invoice.number,
-          series: invoice.series,
-          issueDate: invoice.issueDate,
-          totalAmount: invoice.totalAmount,
-          status: 'VALIDATED',
-        },
-        select: { id: true },
-      });
-
-      await tx.accountPayable.createMany({
-        data: installments.map((installment) => ({
-          companyId,
-          // A conta nasce de nota — é o caminho que sempre existiu. O
-          // lançamento avulso do Financeiro é o outro (`MANUAL`).
-          origin: 'INVOICE' as const,
-          invoiceId: created.id,
-          // Copiados da nota que acabou de ser criada, para a parcela ter o
-          // fornecedor e a atribuição de custo na própria linha.
-          supplierId,
-          costCenterId,
-          constructionSiteId,
-          amount: installment.amount,
-          dueDate: installment.dueDate,
-        })),
-      });
-
-      await tx.inboundInvoice.update({
-        where: { id, companyId },
-        data: {
-          status: finalStatus,
-          purchaseOrderId: order?.id ?? null,
-          // Grava o vínculo que a importação não tinha como fazer, para a nota
-          // não continuar dizendo que o emitente é desconhecido depois de
-          // virar conta a pagar em nome dele.
-          supplierId,
-          invoiceId: created.id,
-          reconciledAt: new Date(),
-          reconciledById: actingUserId,
-          paymentMethod: dto.paymentMethod,
-          paymentTerms: dto.paymentTerms,
-          notes: dto.notes ?? null,
-        },
-      });
-    });
-
-    await this.auditLogger.log({
-      companyId,
-      userId: actingUserId,
-      action: 'UPDATE',
-      entityType: 'InboundInvoice',
-      entityId: id,
-      ipAddress,
-      changes: {
-        action: 'reconcile',
-        // Explícito, e não deduzido da ausência de `purchaseOrderId`: quem ler
-        // a auditoria daqui a um ano precisa ver que a nota foi MARCADA como
-        // sem ordem, não descobrir isso por um campo nulo.
-        withoutPurchaseOrder: order === null,
-        purchaseOrderId: order?.id ?? null,
-        purchaseOrderCode: order?.code ?? null,
-        costCenterId,
-        constructionSiteId,
-        supplierId,
-        status: finalStatus,
-        amountAccepted: invoice.totalAmount.toFixed(2),
-        // O que estava divergente NO MOMENTO da conciliação, e o aceite
-        // explícito de quem confirmou. Sem isto, a divergência ficava só no
-        // status e ninguém sabia depois em quê ela consistia.
-        divergences: divergenceSummary,
-        divergenceAccepted: divergenceSummary.length > 0 ? Boolean(dto.acceptDivergence) : false,
-        paymentMethod: dto.paymentMethod,
-        paymentTerms: dto.paymentTerms,
-        installments: installments.length,
+        return { invoice, order, installments, finalStatus };
       },
-    });
+      { timeout: 20_000, maxWait: 10_000 },
+    );
 
     this.logger.log(
       `Nota ${invoice.number} conciliada ${order ? `com a OC ${order.code}` : 'sem ordem de compra'} ` +
@@ -893,10 +953,11 @@ export class InboundInvoicesService {
   private async reconciledAmountByOrder(
     companyId: string,
     orderIds: string[],
+    client: Prisma.TransactionClient = this.prisma,
   ): Promise<Map<string, Prisma.Decimal>> {
     if (orderIds.length === 0) return new Map();
 
-    const rows = await this.prisma.inboundInvoice.groupBy({
+    const rows = await client.inboundInvoice.groupBy({
       by: ['purchaseOrderId'],
       where: {
         companyId,
@@ -924,6 +985,7 @@ export class InboundInvoicesService {
 /// os dois para o mesmo formato aqui evita que a comparação precise saber de
 /// qual lado cada linha veio.
 function toComparableItem(item: {
+  id: string;
   description: string;
   unit: string | null;
   quantity: Prisma.Decimal;
@@ -931,6 +993,7 @@ function toComparableItem(item: {
   totalPrice: Prisma.Decimal;
 }): ComparableItem {
   return {
+    id: item.id,
     description: item.description,
     unit: item.unit,
     quantity: item.quantity,
@@ -956,6 +1019,13 @@ function describeItemDivergence(item: ItemComparison): string {
   };
   const quais = item.differences.map((campo) => campos[campo] ?? campo).join(', ');
   return `${item.order!.description}: ${quais} diferem`;
+}
+
+function describeUnitDivergence(item: ItemComparison): string {
+  const unidades = `${item.order!.description} (nota: ${item.invoice!.unit}, ordem: ${item.order!.unit})`;
+  return item.unitEquivalence === 'CONFIRMABLE'
+    ? `${unidades} — confirme a equivalência 1:1 para prosseguir`
+    : `${unidades} — exige conversão de quantidade`;
 }
 
 function format(value: Prisma.Decimal): string {

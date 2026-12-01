@@ -21,6 +21,7 @@ import type {
   CostCenterOption,
   OpenPurchaseOrder,
   PurchaseOrderSuggestion,
+  UnitEquivalence,
 } from '../types';
 import { CompatibilityChecks } from './compatibility-checks';
 import { ItemComparisonTable } from './item-comparison-table';
@@ -55,6 +56,8 @@ interface PurchaseOrderPanelProps {
   /// Comparação da ordem escolhida À MÃO — as sugeridas já trazem a delas.
   /// Buscada sob demanda porque só faz sentido para a que foi selecionada.
   manualCompatibility?: CompatibilityReport | null;
+  equivalences?: UnitEquivalence[];
+  onEquivalenceChange?: (pair: UnitEquivalence, confirmed: boolean) => void;
   readOnly?: boolean;
 }
 
@@ -71,6 +74,8 @@ export function PurchaseOrderPanel({
   isLoading,
   invoiceAmount,
   manualCompatibility = null,
+  equivalences,
+  onEquivalenceChange,
   readOnly = false,
 }: PurchaseOrderPanelProps) {
   const selected = suggestions.find((suggestion) => suggestion.id === selectedId) ?? null;
@@ -91,7 +96,8 @@ export function PurchaseOrderPanel({
 
   // A sugerida já vem com a comparação pronta do servidor; a escolhida à mão
   // busca a dela sob demanda. Os dois caminhos desembocam no mesmo relatório.
-  const compatibility = selected?.compatibility ?? manualCompatibility;
+  // Com equivalência confirmada, a versão revalidada substitui a da sugestão.
+  const compatibility = manualCompatibility ?? selected?.compatibility;
 
   return (
     <Card>
@@ -313,7 +319,11 @@ export function PurchaseOrderPanel({
                 {compatibility.itemsComparable && (
                   <>
                     <Separator />
-                    <ItemComparisonTable items={compatibility.items} />
+                    <ItemComparisonTable
+                      items={compatibility.items}
+                      equivalences={equivalences}
+                      onEquivalenceChange={readOnly ? undefined : onEquivalenceChange}
+                    />
                   </>
                 )}
               </>
