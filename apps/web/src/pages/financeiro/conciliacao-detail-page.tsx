@@ -21,6 +21,7 @@ import { ApiError } from '@/lib/api-client';
 import { InvoicePanel } from '@/features/conciliacao/components/invoice-panel';
 import { PurchaseOrderPanel } from '@/features/conciliacao/components/purchase-order-panel';
 import { ReconcileForm } from '@/features/conciliacao/components/reconcile-form';
+import { UnlinkedItemsDialog } from '@/features/conciliacao/components/unlinked-items-dialog';
 import { useReconcileInboundInvoice } from '@/features/conciliacao/hooks/use-inbound-invoice-mutations';
 import {
   useCostCenters,
@@ -92,6 +93,10 @@ export function ConciliacaoDetailPage() {
     orderId: '',
     links: [],
   });
+
+  /// Perguntado a cada envio, sem guardar a resposta: voltar e mexer nas
+  /// ligações não pode levar junto um "sim" dado antes.
+  const [askingUnlinked, setAskingUnlinked] = useState(false);
 
   const form = useForm<ReconcileFormValues>({
     resolver: zodResolver(reconcileFormSchema),
@@ -217,6 +222,10 @@ export function ConciliacaoDetailPage() {
   const unitsBlocked = Boolean(
     compatibility?.items.some((item) => item.differences.includes('unit')),
   );
+  const unlinkedItems =
+    mode === 'order'
+      ? (compatibility?.items.filter((item) => item.status === 'ONLY_IN_INVOICE') ?? [])
+      : [];
   const undoneConflict = compatibility?.undoneUnitConflicts?.[0];
   const canSubmit =
     mode === 'no-order'
@@ -228,6 +237,20 @@ export function ConciliacaoDetailPage() {
         !isRevalidating &&
         !unitsBlocked &&
         !undoneConflict;
+
+  function askBeforeSubmit(values: ReconcileFormValues) {
+    if (unlinkedItems.length > 0) {
+      setAskingUnlinked(true);
+      return undefined;
+    }
+    return onSubmit(values);
+  }
+
+  function confirmUnlinked() {
+    setAskingUnlinked(false);
+    // Revalida: a tela pode ter mudado enquanto a pergunta estava aberta.
+    if (canSubmit && !reconcileMutation.isPending) void form.handleSubmit(onSubmit)();
+  }
 
   async function onSubmit(values: ReconcileFormValues) {
     setSubmitError(null);
@@ -280,7 +303,11 @@ export function ConciliacaoDetailPage() {
       </div>
 
       <Form {...form}>
-        <form onSubmit={form.handleSubmit(onSubmit)} className="flex flex-col gap-6" noValidate>
+        <form
+          onSubmit={form.handleSubmit(askBeforeSubmit)}
+          className="flex flex-col gap-6"
+          noValidate
+        >
           {/* Comparação lado a lado. Empilha no mobile — confrontar dois
               números em colunas de 160px não ajudaria ninguém. */}
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
@@ -414,6 +441,13 @@ export function ConciliacaoDetailPage() {
           )}
         </form>
       </Form>
+
+      <UnlinkedItemsDialog
+        items={unlinkedItems}
+        open={askingUnlinked}
+        onOpenChange={setAskingUnlinked}
+        onConfirm={confirmUnlinked}
+      />
     </div>
   );
 }
