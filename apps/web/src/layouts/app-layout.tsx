@@ -4,6 +4,7 @@ import { SidebarProvider } from '@/components/sidebar/sidebar-provider';
 import { AppSidebar } from '@/components/sidebar/app-sidebar';
 import { MobileSidebar } from '@/components/sidebar/mobile-sidebar';
 import { SiteHeader } from '@/components/layout/site-header';
+import { UnitTour } from '@/features/tour/unit-tour';
 
 export function AppLayout() {
   return (
@@ -19,6 +20,7 @@ export function AppLayout() {
           </main>
         </div>
       </div>
+      <UnitTour />
     </SidebarProvider>
   );
 }
